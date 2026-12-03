@@ -55,7 +55,10 @@ the figures here measure the costs that grow with a store:
   writes the memtable, so reads and writes wait for it, for a time that grows
   with the memtable's size. With `durability`, every write holds the lock
   across its `fsync`. Moving the flush off the lock is planned.
-- **A scan holds its whole range in memory** before it returns.
+- **A scan holds its whole range in memory** before it returns. Since 1.5,
+  `scan_limit(range, n)` holds at most `n` pairs and reads only the blocks they
+  come from: 10 pairs of a 1,000,000-key store take about 8 µs, against about
+  240 ms for `scan` of the whole store (`benches/scan_range.rs`).
 
 ---
 

@@ -669,7 +669,58 @@ impl Lsm {
     where
         R: RangeBounds<Vec<u8>>,
     {
-        self.engine.scan(range)
+        self.engine.scan(range, usize::MAX)
+    }
+
+    /// The first `limit` live `(key, value)` pairs whose key falls in
+    /// `range`, in ascending key order: what `self.scan(range)?.take(limit)`
+    /// would yield at the same moment, as a [`Scan`] of at most `limit`
+    /// pairs.
+    ///
+    /// The bounds are those of [`scan`](Self::scan), and so is the snapshot:
+    /// it is taken at the call, a [`write`](Self::write) batch is wholly in
+    /// it or wholly out of it, and later writes, flushes, and compactions do
+    /// not change it. Deleted and overwritten keys do not count toward
+    /// `limit`.
+    ///
+    /// Unlike `scan`, the work follows `limit`, not the range: the result
+    /// holds at most `limit` pairs, and each run reads only the blocks up to
+    /// its last pair in the result (plus the deleted or overwritten entries
+    /// before it). Memory also holds the buffer's deletions in the range up
+    /// to that point. A `limit` of 0 reads nothing. Use it to page through a
+    /// large range: start the next page after the last key returned.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::ops::Bound;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = tempfile::tempdir()?;
+    /// let db = lsm_db::Lsm::open(dir.path())?;
+    /// for k in [b"a", b"b", b"c", b"d"] {
+    ///     db.put(k, b"v")?;
+    /// }
+    /// db.delete(b"b")?;
+    ///
+    /// let page: Vec<_> = db.scan_limit(.., 2)?.map(|(k, _)| k).collect();
+    /// assert_eq!(page, vec![b"a".to_vec(), b"c".to_vec()]);
+    ///
+    /// // The next page starts after the last key of this one.
+    /// let after = (Bound::Excluded(b"c".to_vec()), Bound::Unbounded);
+    /// let next: Vec<_> = db.scan_limit(after, 2)?.map(|(k, _)| k).collect();
+    /// assert_eq!(next, vec![b"d".to_vec()]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`scan`](Self::scan).
+    pub fn scan_limit<R>(&self, range: R, limit: usize) -> Result<Scan>
+    where
+        R: RangeBounds<Vec<u8>>,
+    {
+        self.engine.scan(range, limit)
     }
 
     /// Force the in-memory buffer to disk as a new run.
@@ -720,8 +771,10 @@ impl Lsm {
     ///
     /// As [`scan`](Self::scan).
     pub fn scan_prefix(&self, prefix: &[u8]) -> Result<Scan> {
-        self.engine
-            .scan((Bound::Included(prefix.to_vec()), prefix_end(prefix)))
+        self.engine.scan(
+            (Bound::Included(prefix.to_vec()), prefix_end(prefix)),
+            usize::MAX,
+        )
     }
 
     /// Close the database: stop the background compactor and flush the
@@ -885,31 +938,51 @@ impl Engine {
         Ok(None)
     }
 
-    fn scan<R>(&self, range: R) -> Result<Scan>
+    /// The first `limit` live pairs in `range` (`usize::MAX`: all of them).
+    fn scan<R>(&self, range: R, limit: usize) -> Result<Scan>
     where
         R: RangeBounds<Vec<u8>>,
     {
+        if limit == 0 {
+            return Ok(Scan::new(Vec::new()));
+        }
         let start = range.start_bound().map(Vec::as_slice);
         let end = range.end_bound().map(Vec::as_slice);
         let (mem, runs) = {
             let inner = self.read_guard();
-            let mem: Vec<(Vec<u8>, Record)> = inner
-                .memtable
-                .range(start, end)
-                .map(|(k, r)| (k.clone(), r.clone()))
-                .collect();
+            // The buffer's values are live, so its first `limit` values
+            // bound the result: every pair returned is at or below the last
+            // of them, and the buffer entries after it are not needed.
+            let mut mem: Vec<(Vec<u8>, Record)> = Vec::new();
+            let mut values = 0;
+            for (key, record) in inner.memtable.range(start, end) {
+                mem.push((key.clone(), record.clone()));
+                if matches!(record, Record::Value(_)) {
+                    values += 1;
+                    if values == limit {
+                        break;
+                    }
+                }
+            }
             (mem, inner.runs.clone())
         };
 
         // Each run starts at the block that can hold the range's start, so
-        // a scan costs its range, not every key before it.
+        // a scan costs its range, not every key before it; and each run
+        // reads a block only when the merge reaches it, so a limited scan
+        // stops reading at its last pair.
         let cursors = runs.iter().map(|r| r.cursor_from(start)).collect();
         let mut out = Vec::new();
         for item in Merge::new(mem, cursors) {
             let (key, value) = item?;
             match position(&range, &key) {
                 Pos::Below => {}
-                Pos::In => out.push((key, value)),
+                Pos::In => {
+                    out.push((key, value));
+                    if out.len() == limit {
+                        break;
+                    }
+                }
                 Pos::Above => break, // ascending stream: nothing further qualifies
             }
         }
@@ -1673,6 +1746,49 @@ mod tests {
             block_reads::count() >= 1,
             "a hit must read at least one block"
         );
+    }
+
+    /// A limited scan reads the blocks up to its last pair, not the range:
+    /// a limit of 0 reads none, and a small limit over a large run reads a
+    /// block or two where the full scan reads them all.
+    #[cfg(feature = "bloom")]
+    #[test]
+    fn test_scan_limit_reads_only_the_blocks_it_returns() {
+        use crate::sstable::block_reads;
+
+        let (_d, db) = db_no_autocompact();
+        // One batch: a put each would sync 20,000 times with `durability`.
+        let mut batch = Batch::new();
+        for i in 0..20_000u32 {
+            batch.put(
+                format!("k{i:06}").as_bytes(),
+                b"value-payload-of-modest-size",
+            );
+        }
+        db.write(batch).unwrap();
+        db.flush().unwrap();
+
+        block_reads::reset();
+        assert_eq!(db.scan_limit(.., 0).unwrap().len(), 0);
+        assert_eq!(block_reads::count(), 0, "a limit of 0 reads nothing");
+
+        block_reads::reset();
+        let all = db.scan(..).unwrap().len();
+        let full = block_reads::count();
+        assert_eq!(all, 20_000);
+        assert!(full > 20, "the store spans many blocks ({full})");
+
+        block_reads::reset();
+        let page: Vec<_> = db.scan_limit(.., 10).unwrap().collect();
+        assert_eq!(page.len(), 10);
+        assert_eq!(page[0].0, b"k000000".to_vec());
+        assert!(block_reads::count() <= 2, "{}", block_reads::count());
+
+        block_reads::reset();
+        let from = (Bound::Excluded(b"k010000".to_vec()), Bound::Unbounded);
+        let page: Vec<_> = db.scan_limit(from, 10).unwrap().collect();
+        assert_eq!(page[0].0, b"k010001".to_vec());
+        assert!(block_reads::count() <= 2, "{}", block_reads::count());
     }
 
     /// Compaction installs a sidecar for its output and removes the obsoleted

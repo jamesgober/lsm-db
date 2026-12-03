@@ -17,7 +17,7 @@
 > Complete reference for every public item in `lsm-db`, with parameter notes and
 > runnable examples.
 >
-> **Status: `1.4.1`, stable. API frozen until 2.0.** The surface below is frozen
+> **Status: `1.5.0`, stable. API frozen until 2.0.** The surface below is frozen
 > — no breaking change — over a multi-run engine with background compaction, a
 > block cache, optional crash-safe writes (`durability`), and optional
 > bloom-filtered point reads (`bloom`). The on-disk format is frozen for the 1.x
@@ -50,6 +50,7 @@
     - [`Lsm::write`](#lsmwrite)
     - [`Lsm::scan`](#lsmscan)
     - [`Lsm::scan_prefix`](#lsmscan_prefix)
+    - [`Lsm::scan_limit`](#lsmscan_limit)
     - [`Lsm::flush`](#lsmflush)
     - [`Lsm::close`](#lsmclose)
     - [`Lsm::rebuild_manifest`](#lsmrebuild_manifest)
@@ -573,6 +574,53 @@ db.put(b"user:2", b"bo")?;
 db.put(b"users", b"not a user key")?;
 let users: Vec<_> = db.scan_prefix(b"user:")?.map(|(k, _)| k).collect();
 assert_eq!(users, vec![b"user:1".to_vec(), b"user:2".to_vec()]);
+# Ok(())
+# }
+```
+
+---
+
+#### `Lsm::scan_limit`
+
+```rust
+pub fn scan_limit<R>(&self, range: R, limit: usize) -> Result<Scan>
+where
+    R: RangeBounds<Vec<u8>>,
+```
+
+Since 1.5. The first `limit` live `(key, value)` pairs whose key falls in
+`range`, in ascending key order: what `scan(range)?.take(limit)` would yield at
+the same moment, as a [`Scan`](#scan) of at most `limit` pairs.
+
+The bounds and the snapshot are those of [`scan`](#lsmscan): the snapshot is
+taken at the call, a [`write`](#lsmwrite) batch is wholly in it or wholly out
+of it, and later writes, flushes, and compactions do not change it. Deleted and
+overwritten keys do not count toward `limit`.
+
+Unlike `scan`, the work follows `limit`, not the range: the result holds at
+most `limit` pairs, and each run reads only the blocks up to its last pair in
+the result (plus the deleted or overwritten entries before it). Memory also
+holds the write buffer's deletions in the range up to that point. A `limit` of
+0 reads nothing. Use it to page through a large range: start the next page
+after the last key returned.
+
+```rust
+# use std::ops::Bound;
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let dir = tempfile::tempdir()?;
+let db = lsm_db::Lsm::open(dir.path())?;
+for k in [b"a", b"b", b"c", b"d"] {
+    db.put(k, b"v")?;
+}
+db.delete(b"b")?;
+
+let page: Vec<_> = db.scan_limit(.., 2)?.map(|(k, _)| k).collect();
+assert_eq!(page, vec![b"a".to_vec(), b"c".to_vec()]);
+
+// The next page starts after the last key of this one.
+let after = (Bound::Excluded(b"c".to_vec()), Bound::Unbounded);
+let next: Vec<_> = db.scan_limit(after, 2)?.map(|(k, _)| k).collect();
+assert_eq!(next, vec![b"d".to_vec()]);
 # Ok(())
 # }
 ```

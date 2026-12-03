@@ -18,6 +18,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.5.0] - 2026-12-03
+
+A range scan that stops after a given number of pairs. The API is additive
+and the on-disk format is unchanged.
+
+### Added
+
+- `Lsm::scan_limit(range, limit)`: the first `limit` live pairs of `range`, as `scan(range)?.take(limit)` would yield them at the same moment, at a cost that follows `limit` instead of the range. The write buffer is copied only up to the `limit`-th live pair, the merge stops at `limit` pairs, and each run reads only the blocks up to its last pair in the result. On a 1,000,000-key store, 10 pairs take about 8 µs against about 240 ms for the whole scan (`benches/scan_range.rs`).
+
+---
+
 ## [1.4.1] - 2026-11-12
 
 bloom-lib 1.1 for the `bloom` feature, and sidecars that are checked against
@@ -566,7 +577,8 @@ Initial scaffold and repository bootstrap. No lsm-db logic yet &mdash; this rele
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/jamesgober/lsm-db/compare/v1.4.1...v1.5.0
 [1.4.1]: https://github.com/jamesgober/lsm-db/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/jamesgober/lsm-db/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/jamesgober/lsm-db/compare/v1.2.1...v1.3.0

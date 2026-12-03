@@ -98,7 +98,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! lsm-db = { version = "1.4", default-features = false, features = ["alloc"] }
+//! lsm-db = { version = "1.5", default-features = false, features = ["alloc"] }
 //! ```
 //!
 //! CRC32C is part of the format, so every build computes identical checksums.
