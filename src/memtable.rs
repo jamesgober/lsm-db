@@ -15,6 +15,11 @@ use std::ops::Bound;
 
 use crate::record::Record;
 
+/// The heap a record holds besides its key and value bytes, estimated: its
+/// slot in a map node (nodes run about two-thirds full) and two allocations
+/// (key and value) with the allocator's own overhead.
+pub(crate) const ENTRY_OVERHEAD: usize = std::mem::size_of::<(Vec<u8>, Record)>() * 3 / 2 + 32;
+
 /// A sorted, in-memory buffer of the most recent write per key.
 #[derive(Debug, Default)]
 pub(crate) struct MemTable {
@@ -73,6 +78,13 @@ impl MemTable {
     #[inline]
     pub(crate) fn approx_size(&self) -> usize {
         self.approx_size
+    }
+
+    /// The heap the buffer holds, estimated: its key and value bytes plus
+    /// [`ENTRY_OVERHEAD`] per record.
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.approx_size + self.entries.len() * ENTRY_OVERHEAD
     }
 
     /// How many records the buffer holds.

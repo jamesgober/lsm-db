@@ -177,6 +177,21 @@ impl Shard {
         }
     }
 
+    /// Drop every block of run `run_id`, cached or remembered as a first miss.
+    fn forget_run(&mut self, run_id: u64) {
+        // Backwards: `remove` moves the last slot, already checked, into `i`.
+        for i in (0..self.slots.len()).rev() {
+            if self.slots[i].key.run_id == run_id {
+                self.remove(i);
+            }
+        }
+        if self.hand >= self.slots.len() {
+            self.hand = 0;
+        }
+        self.missed.retain(|key| key.run_id != run_id);
+        self.missed_order.retain(|key| key.run_id != run_id);
+    }
+
     /// Remove the block in slot `i`. The last slot moves into its place.
     fn remove(&mut self, i: usize) {
         let old = self.slots.swap_remove(i);
@@ -251,13 +266,34 @@ impl BlockCache {
             .insert(key, block, charge);
     }
 
+    /// Drop every block of run `run_id`: for a run compaction removed, whose
+    /// blocks no new reader asks for. A reader still holding the run may
+    /// cache one again; eviction removes it in time.
+    pub(crate) fn forget_run(&self, run_id: u64) {
+        if !self.enabled {
+            return;
+        }
+        for shard in &self.shards {
+            shard
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .forget_run(run_id);
+        }
+    }
+
+    /// The bytes charged by the resident blocks, and how many blocks there
+    /// are. Takes each shard's lock in turn.
+    pub(crate) fn usage(&self) -> (usize, usize) {
+        self.shards.iter().fold((0, 0), |(bytes, blocks), s| {
+            let shard = s.lock().unwrap_or_else(|p| p.into_inner());
+            (bytes + shard.bytes, blocks + shard.slots.len())
+        })
+    }
+
     /// Total bytes charged by the resident blocks. Test-only.
     #[cfg(test)]
     pub(crate) fn resident_bytes(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.lock().unwrap_or_else(|p| p.into_inner()).bytes)
-            .sum()
+        self.usage().0
     }
 
     fn shard(&self, key: BlockKey) -> &Mutex<Shard> {
@@ -319,6 +355,34 @@ mod tests {
             !BlockCache::new(0).admit(key(1, 0)),
             "a disabled cache admits nothing"
         );
+    }
+
+    /// Forgetting a run drops its blocks and its remembered misses and
+    /// keeps every other run's.
+    #[test]
+    fn test_forget_run_drops_only_that_run() {
+        let c = BlockCache::new(1 << 20);
+        for run in [1, 2] {
+            for blk in 0..20 {
+                let b = block(blk as u8);
+                c.insert(key(run, blk), Arc::clone(&b), charge(&b));
+            }
+        }
+        assert!(!c.admit(key(1, 99)));
+        let one = charge(&block(0));
+        assert_eq!(c.usage(), (40 * one, 40));
+
+        c.forget_run(1);
+        assert_eq!(c.usage(), (20 * one, 20));
+        assert!((0..20).all(|blk| c.get(key(1, blk)).is_none()));
+        assert!((0..20).all(|blk| c.get(key(2, blk)).is_some()));
+        assert!(!c.admit(key(1, 99)), "the run's first miss is forgotten");
+
+        // The cache stays usable: the CLOCK hand is back in range.
+        let b = block(7);
+        c.insert(key(3, 0), Arc::clone(&b), charge(&b));
+        assert!(c.get(key(3, 0)).is_some());
+        BlockCache::new(0).forget_run(1);
     }
 
     #[test]

@@ -98,7 +98,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! lsm-db = { version = "1.6", default-features = false, features = ["alloc"] }
+//! lsm-db = { version = "1.7", default-features = false, features = ["alloc"] }
 //! ```
 //!
 //! CRC32C is part of the format, so every build computes identical checksums.
@@ -180,6 +180,8 @@ mod lock;
 #[cfg(feature = "std")]
 mod manifest;
 #[cfg(feature = "std")]
+mod memory;
+#[cfg(feature = "std")]
 mod memtable;
 #[cfg(feature = "std")]
 mod merge;
@@ -199,6 +201,8 @@ pub use crate::config::{
 #[cfg(feature = "std")]
 pub use crate::db::Lsm;
 pub use crate::error::{Error, Result};
+#[cfg(feature = "std")]
+pub use crate::memory::MemoryUsage;
 #[cfg(feature = "std")]
 pub use crate::scan::Scan;
 

@@ -25,8 +25,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::thread::JoinHandle;
 
 use crate::batch::{Batch, Op};
@@ -38,6 +38,7 @@ use crate::error::{Error, Result};
 use crate::format;
 use crate::lock::{DirLock, LOCK_FILE};
 use crate::manifest::{self, Manifest};
+use crate::memory::MemoryUsage;
 use crate::memtable::MemTable;
 use crate::merge::Merge;
 use crate::record::Record;
@@ -86,6 +87,12 @@ struct Engine {
     /// Shared cache of decoded data blocks, consulted by point lookups across
     /// every run.
     cache: Arc<BlockCache>,
+    /// Runs compaction removed from the live set, for [`Lsm::memory`] to
+    /// count those a read still holds. Pruned of the closed ones at each
+    /// compaction and each report.
+    retired: Mutex<Vec<Weak<SsTable>>>,
+    /// The heap a running compaction holds; 0 when none runs.
+    compaction_bytes: AtomicUsize,
     /// Make the next compaction of this engine panic. Test-only.
     #[cfg(test)]
     inject_panic: AtomicBool,
@@ -368,6 +375,8 @@ impl Lsm {
             cond: Condvar::new(),
             last_error: Mutex::new(None),
             cache,
+            retired: Mutex::new(Vec::new()),
+            compaction_bytes: AtomicUsize::new(0),
             #[cfg(test)]
             inject_panic: AtomicBool::new(false),
         });
@@ -777,6 +786,34 @@ impl Lsm {
         )
     }
 
+    /// What the engine holds in memory now: the write buffer, the block
+    /// cache, the live runs' indexes and filters, runs a read still holds
+    /// after compaction removed them, and a running compaction.
+    ///
+    /// Cheap enough to poll from a metrics loop: it takes the engine's read
+    /// lock briefly and each block-cache shard's lock in turn.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = tempfile::tempdir()?;
+    /// let db = lsm_db::Lsm::open(dir.path())?;
+    /// db.put(b"k", b"v")?;
+    /// let memory = db.memory();
+    /// assert_eq!(memory.memtable_entries(), 1);
+    /// assert!(memory.memtable_bytes() >= 2);
+    /// db.flush()?;
+    /// assert_eq!(db.memory().memtable_bytes(), 0);
+    /// assert_eq!(db.memory().runs(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn memory(&self) -> MemoryUsage {
+        self.engine.memory()
+    }
+
     /// Close the database: stop the background compactor and flush the
     /// in-memory buffer, returning any error the flush hits.
     ///
@@ -1090,6 +1127,39 @@ impl Engine {
     /// The merge runs with no lock held; only the final swap and manifest write
     /// take the write lock. Concurrency safety rests on the snapshot taken up
     /// front and on reference-counted run files (see module docs).
+    fn memory(&self) -> MemoryUsage {
+        let mut usage = MemoryUsage {
+            memtable_capacity: self.config.memtable_capacity_bytes(),
+            block_cache_capacity: self.config.block_cache_capacity_bytes(),
+            ..MemoryUsage::default()
+        };
+        {
+            let inner = self.read_guard();
+            usage.memtable_entries = inner.memtable.len();
+            usage.memtable_bytes = inner.memtable.heap_bytes();
+            usage.runs = inner.runs.len();
+            for run in &inner.runs {
+                usage.run_index_bytes += run.index_bytes();
+                usage.run_filter_bytes += run.filter_bytes();
+            }
+        }
+        (usage.block_cache_bytes, usage.block_cache_blocks) = self.cache.usage();
+        // Count the retired runs from strong references taken one at a time,
+        // so a run closing meanwhile is not held open by this report. If the
+        // last read lets go while it is counted, the run closes here.
+        let retired: Vec<Weak<SsTable>> = {
+            let mut retired = self.retired.lock().unwrap_or_else(|p| p.into_inner());
+            retired.retain(|run| run.strong_count() > 0);
+            retired.clone()
+        };
+        for run in retired.iter().filter_map(Weak::upgrade) {
+            usage.retired_runs += 1;
+            usage.retired_bytes += run.index_bytes() + run.filter_bytes();
+        }
+        usage.compaction_bytes = self.compaction_bytes.load(Ordering::Relaxed);
+        usage
+    }
+
     fn compact_once(&self) -> Result<()> {
         if self.compacting.swap(true, Ordering::AcqRel) {
             return Ok(()); // another compaction is already running
@@ -1102,6 +1172,14 @@ impl Engine {
             }
         }
         let _running = Running(&self.compacting);
+        // The compaction's heap figure falls back to 0 however it ends.
+        struct Holding<'a>(&'a AtomicUsize);
+        impl Drop for Holding<'_> {
+            fn drop(&mut self) {
+                self.0.store(0, Ordering::Relaxed);
+            }
+        }
+        let _holding = Holding(&self.compaction_bytes);
         self.compact_inner()
     }
 
@@ -1144,10 +1222,20 @@ impl Engine {
             let cursors = inputs.iter().map(|r| r.cursor()).collect();
             // Merging every run, so this output is the only level — tombstones
             // have nothing left to mask and are dropped.
+            let filter_bytes = filter.heap_bytes();
+            self.compaction_bytes
+                .store(filter_bytes + writer.heap_bytes(), Ordering::Relaxed);
+            let mut since = 0u32;
             for item in Merge::new(Vec::new(), cursors) {
                 let (key, value) = item?;
                 writer.push(&key, &Record::Value(value))?;
                 filter.add(&key);
+                since += 1;
+                if since == 1024 {
+                    since = 0;
+                    self.compaction_bytes
+                        .store(filter_bytes + writer.heap_bytes(), Ordering::Relaxed);
+                }
             }
             #[cfg(test)]
             if self.inject_panic.swap(false, Ordering::SeqCst) {
@@ -1197,6 +1285,16 @@ impl Engine {
                 input.mark_obsolete();
             }
             inner.runs = new_runs;
+        }
+        // No new read reaches the inputs, so their cached blocks only take
+        // the room of live ones: drop them now rather than wait for eviction.
+        for input in &inputs {
+            self.cache.forget_run(input.run_id());
+        }
+        {
+            let mut retired = self.retired.lock().unwrap_or_else(|p| p.into_inner());
+            retired.retain(|run| run.strong_count() > 0);
+            retired.extend(inputs.iter().map(Arc::downgrade));
         }
         // Drop the snapshot; obsolete files are removed once no reader holds them.
         drop(inputs);
@@ -1855,6 +1953,69 @@ mod tests {
             block_reads::count(),
             0,
             "a repeat lookup must be served from the block cache"
+        );
+    }
+
+    /// The memory report follows the write buffer, the runs, the cache, and
+    /// compaction: a compaction drops the removed runs' cached blocks, and a
+    /// removed run a read still holds is counted until it is let go.
+    #[test]
+    fn test_memory_report_follows_compaction() {
+        let (_d, db) = db_no_autocompact();
+        let empty = db.memory();
+        assert_eq!(empty.memtable_entries(), 0);
+        assert_eq!(empty.total_bytes(), 0);
+        assert_eq!(empty.memtable_capacity(), crate::DEFAULT_MEMTABLE_CAPACITY);
+        assert_eq!(
+            empty.block_cache_capacity(),
+            crate::DEFAULT_BLOCK_CACHE_CAPACITY
+        );
+
+        for run in 0..3u32 {
+            for i in 0..200u32 {
+                db.put(format!("k{run}-{i:04}"), [7u8; 100]).unwrap();
+            }
+            if run == 0 {
+                let before = db.memory();
+                assert_eq!(before.memtable_entries(), 200);
+                assert!(before.memtable_bytes() > 200 * 107, "{before:?}");
+            }
+            db.flush().unwrap();
+        }
+        // Twice each: a block is cached on its second miss.
+        for _ in 0..2 {
+            for run in 0..3u32 {
+                let _ = db.get(format!("k{run}-0000")).unwrap();
+            }
+        }
+        let flushed = db.memory();
+        assert_eq!(flushed.memtable_bytes(), 0);
+        assert_eq!(flushed.runs(), 3);
+        assert!(flushed.run_index_bytes() > 0);
+        assert_eq!(flushed.block_cache_blocks(), 3, "{flushed:?}");
+        assert!(flushed.block_cache_bytes() > 0);
+
+        // A read holding the runs across the compaction.
+        let held = db.engine.read_guard().runs.clone();
+        db.compact_now().unwrap();
+        let compacted = db.memory();
+        assert_eq!(compacted.runs(), 1);
+        assert_eq!(compacted.retired_runs(), 3);
+        assert!(compacted.retired_bytes() > 0);
+        assert_eq!(
+            compacted.block_cache_blocks(),
+            0,
+            "the removed runs' blocks leave the cache"
+        );
+        assert_eq!(compacted.compaction_bytes(), 0);
+
+        drop(held);
+        let released = db.memory();
+        assert_eq!(released.retired_runs(), 0);
+        assert_eq!(released.retired_bytes(), 0);
+        assert_eq!(
+            released.total_bytes(),
+            released.run_index_bytes() + released.run_filter_bytes()
         );
     }
 

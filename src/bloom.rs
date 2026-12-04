@@ -115,6 +115,18 @@ mod disabled {
         pub(crate) fn might_contain(&self, _key: &[u8]) -> bool {
             true
         }
+
+        #[inline]
+        pub(crate) fn heap_bytes(&self) -> usize {
+            0
+        }
+    }
+
+    impl RunFilterBuilder {
+        #[inline]
+        pub(crate) fn heap_bytes(&self) -> usize {
+            0
+        }
     }
 }
 
@@ -206,6 +218,17 @@ mod enabled {
         pub(crate) fn finish(self) -> Option<RunFilter> {
             self.filter.map(|filter| RunFilter { filter })
         }
+
+        /// The heap the filter being built holds: its bit array.
+        #[inline]
+        pub(crate) fn heap_bytes(&self) -> usize {
+            self.filter.as_ref().map_or(0, bit_array_bytes)
+        }
+    }
+
+    /// The bytes a filter's bit array holds.
+    fn bit_array_bytes(filter: &BloomFilter<[u8]>) -> usize {
+        usize::try_from(filter.num_bits().div_ceil(8)).unwrap_or(usize::MAX)
     }
 
     impl RunFilter {
@@ -293,6 +316,12 @@ mod enabled {
         #[inline]
         pub(crate) fn might_contain(&self, key: &[u8]) -> bool {
             self.filter.contains(key)
+        }
+
+        /// The heap the filter holds: its bit array.
+        #[inline]
+        pub(crate) fn heap_bytes(&self) -> usize {
+            bit_array_bytes(&self.filter)
         }
     }
 

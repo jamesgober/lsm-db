@@ -18,6 +18,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.7.0] - 2026-12-04
+
+The engine reports what it holds in memory. The on-disk format is unchanged.
+
+### Added
+
+- `Lsm::memory` and `MemoryUsage`: what the engine holds in memory now, by structure. The write buffer's records and heap; the block cache's blocks, bytes, and capacity; the live runs and their index and filter bytes; runs a read still holds after a compaction removed them, with their bytes; and the heap of a running compaction. Byte figures are heap estimates (keys, values, and filter bits plus a fixed allowance per entry); they count what the engine holds, not what the allocator has taken from the system.
+
+### Changed
+
+- A compaction drops the cached blocks of the runs it removed when it finishes. They used to stay in the cache until eviction reached them, taking room from live blocks; no new read asks for them.
+- A run's block index no longer keeps spare capacity from parsing.
+
+---
+
 ## [1.6.0] - 2026-12-04
 
 Point lookups that miss the block cache search the block they read where it
@@ -593,7 +608,8 @@ Initial scaffold and repository bootstrap. No lsm-db logic yet &mdash; this rele
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/jamesgober/lsm-db/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/jamesgober/lsm-db/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/jamesgober/lsm-db/compare/v1.4.1...v1.5.0
 [1.4.1]: https://github.com/jamesgober/lsm-db/compare/v1.4.0...v1.4.1

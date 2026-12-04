@@ -1,0 +1,125 @@
+//! What an engine holds in memory.
+
+/// What an [`Lsm`](crate::Lsm) holds in memory now, by structure: from
+/// [`Lsm::memory`](crate::Lsm::memory).
+///
+/// Byte figures are heap estimates: the keys, values, and bits each structure
+/// holds, plus a fixed allowance per entry for its container and the
+/// allocator. They track what the engine holds, not what the allocator has
+/// taken from the system, which can be more.
+///
+/// The write-ahead log of the `durability` feature holds no buffer of its
+/// own beyond one record frame per writing thread, so it has no figure here.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryUsage {
+    pub(crate) memtable_entries: usize,
+    pub(crate) memtable_bytes: usize,
+    pub(crate) memtable_capacity: usize,
+    pub(crate) block_cache_blocks: usize,
+    pub(crate) block_cache_bytes: usize,
+    pub(crate) block_cache_capacity: usize,
+    pub(crate) runs: usize,
+    pub(crate) run_index_bytes: usize,
+    pub(crate) run_filter_bytes: usize,
+    pub(crate) retired_runs: usize,
+    pub(crate) retired_bytes: usize,
+    pub(crate) compaction_bytes: usize,
+}
+
+impl MemoryUsage {
+    /// Records in the write buffer.
+    #[must_use]
+    pub const fn memtable_entries(&self) -> usize {
+        self.memtable_entries
+    }
+
+    /// The heap the write buffer holds: its key and value bytes and about
+    /// 100 bytes per record for the map and the two allocations. It falls to
+    /// zero at each flush.
+    #[must_use]
+    pub const fn memtable_bytes(&self) -> usize {
+        self.memtable_bytes
+    }
+
+    /// The write buffer's flush threshold, in key and value bytes (see
+    /// [`LsmConfig::memtable_capacity`](crate::LsmConfig::memtable_capacity)).
+    /// [`memtable_bytes`](Self::memtable_bytes) can pass it by the per-record
+    /// allowance.
+    #[must_use]
+    pub const fn memtable_capacity(&self) -> usize {
+        self.memtable_capacity
+    }
+
+    /// Decoded blocks in the block cache.
+    #[must_use]
+    pub const fn block_cache_blocks(&self) -> usize {
+        self.block_cache_blocks
+    }
+
+    /// The bytes the block cache charges its blocks; never above
+    /// [`block_cache_capacity`](Self::block_cache_capacity).
+    #[must_use]
+    pub const fn block_cache_bytes(&self) -> usize {
+        self.block_cache_bytes
+    }
+
+    /// The block cache's capacity in bytes (see
+    /// [`LsmConfig::block_cache_capacity`](crate::LsmConfig::block_cache_capacity)).
+    #[must_use]
+    pub const fn block_cache_capacity(&self) -> usize {
+        self.block_cache_capacity
+    }
+
+    /// Sorted runs in the live set.
+    #[must_use]
+    pub const fn runs(&self) -> usize {
+        self.runs
+    }
+
+    /// The heap the live runs' block indexes hold: one entry per data block,
+    /// with the block's last key.
+    #[must_use]
+    pub const fn run_index_bytes(&self) -> usize {
+        self.run_index_bytes
+    }
+
+    /// The heap the live runs' bloom filters hold (feature `bloom`; 0
+    /// without it).
+    #[must_use]
+    pub const fn run_filter_bytes(&self) -> usize {
+        self.run_filter_bytes
+    }
+
+    /// Runs a compaction removed from the live set that a read still in
+    /// progress holds. Each is closed, and its file deleted, when the last
+    /// such read returns.
+    #[must_use]
+    pub const fn retired_runs(&self) -> usize {
+        self.retired_runs
+    }
+
+    /// The heap the retired runs' indexes and filters hold.
+    #[must_use]
+    pub const fn retired_bytes(&self) -> usize {
+        self.retired_bytes
+    }
+
+    /// The heap a running compaction holds: the filter and the run it is
+    /// building. 0 when none runs.
+    #[must_use]
+    pub const fn compaction_bytes(&self) -> usize {
+        self.compaction_bytes
+    }
+
+    /// The sum of the byte figures: the heap the engine holds, estimated.
+    #[must_use]
+    pub const fn total_bytes(&self) -> usize {
+        self.memtable_bytes
+            + self.block_cache_bytes
+            + self.run_index_bytes
+            + self.run_filter_bytes
+            + self.retired_bytes
+            + self.compaction_bytes
+    }
+}
