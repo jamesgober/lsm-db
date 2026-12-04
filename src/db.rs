@@ -87,6 +87,10 @@ struct Engine {
     /// Shared cache of decoded data blocks, consulted by point lookups across
     /// every run: the engine's own, or one shared with other engines.
     cache: Arc<BlockCache>,
+    /// Runs keep a top level of their index and read the partitions
+    /// through `cache` (`LsmConfig::cache_index` with a cache that holds
+    /// something).
+    paged_index: bool,
     /// The write buffer's bound: the configured capacity until
     /// [`Lsm::set_memtable_capacity`] changes it.
     memtable_capacity: AtomicUsize,
@@ -289,6 +293,7 @@ impl Lsm {
             Some(shared) => Arc::clone(shared.inner()),
             None => BlockCache::new(config.block_cache_capacity_bytes()),
         };
+        let paged_index = config.cache_index_enabled() && cache.capacity() > 0;
 
         // Open the live runs in recency order, attaching each run's bloom filter
         // from its sidecar (a no-op without the `bloom` feature, and a tolerated
@@ -297,7 +302,7 @@ impl Lsm {
         let mut runs = Vec::with_capacity(run_names.len());
         for name in &run_names {
             let path = dir.join(name);
-            let mut table = match SsTable::open(&path) {
+            let mut table = match SsTable::open_with(&path, paged_index) {
                 Ok(table) => table,
                 Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
                     return Err(Error::corruption("manifest references a missing run"));
@@ -383,6 +388,7 @@ impl Lsm {
             cond: Condvar::new(),
             last_error: Mutex::new(None),
             cache,
+            paged_index,
             memtable_capacity: AtomicUsize::new(memtable_capacity),
             retired: Mutex::new(Vec::new()),
             compaction_bytes: AtomicUsize::new(0),
@@ -510,7 +516,7 @@ impl Lsm {
         for name in &names {
             // The footer and index checks every open makes; each block is
             // checked when it is read.
-            let _ = SsTable::open(&dir.join(name))?;
+            let _ = SsTable::open_with(&dir.join(name), true)?;
         }
 
         let current = dir.join(manifest::MANIFEST);
@@ -1159,7 +1165,7 @@ impl Engine {
         // The run's name (and its sidecar's) must be durable before the
         // manifest names it.
         crate::fault::sync_dir(&self.dir)?;
-        let mut table = SsTable::open(final_path)?;
+        let mut table = SsTable::open_with(final_path, self.paged_index)?;
         table.attach_filter(filter);
         table.attach_cache(Arc::clone(&self.cache));
         Ok(table)
@@ -1297,7 +1303,7 @@ impl Engine {
             filter.write_sidecar(&final_path)?;
         }
         crate::fault::sync_dir(&self.dir)?;
-        let mut output = SsTable::open(&final_path)?;
+        let mut output = SsTable::open_with(&final_path, self.paged_index)?;
         output.attach_filter(filter);
         output.attach_cache(Arc::clone(&self.cache));
         let output = Arc::new(output);
@@ -2258,10 +2264,27 @@ mod tests {
     fn test_scans_match_with_and_without_the_block_cache() {
         use std::collections::BTreeMap;
 
-        let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dirs = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
         let cached = Lsm::open(dirs.0.path()).unwrap();
         let plain =
             Lsm::open_with(dirs.1.path(), LsmConfig::new().block_cache_capacity(0)).unwrap();
+        // The index read through the cache, in partitions of four handles
+        // (tests), with room for everything and with a cache so small that
+        // partitions are read again.
+        let paged = Lsm::open_with(dirs.2.path(), LsmConfig::new().cache_index(true)).unwrap();
+        let tight = Lsm::open_with(
+            dirs.3.path(),
+            LsmConfig::new()
+                .cache_index(true)
+                .block_cache_capacity(16 * 1024),
+        )
+        .unwrap();
+        let all = [&cached, &plain, &paged, &tight];
         let key = |i: u32| format!("k{i:05}").into_bytes();
         let mut model = BTreeMap::new();
         for run in 0..4u32 {
@@ -2275,7 +2298,7 @@ mod tests {
         for i in (0..3_000).step_by(11) {
             let _ = model.insert(key(i), b"in the buffer".to_vec());
         }
-        for db in [&cached, &plain] {
+        for db in all {
             for run in 0..4u32 {
                 for i in (run..3_000).step_by(3) {
                     db.put(key(i), format!("v{run}-{i}")).unwrap();
@@ -2317,7 +2340,7 @@ mod tests {
                             } else {
                                 Vec::new()
                             };
-                            for db in [&cached, &plain] {
+                            for db in all {
                                 let got: Vec<_> = db.scan(range.clone()).unwrap().collect();
                                 assert_eq!(got, want, "{range:?}");
                                 let got: Vec<_> =
@@ -2329,8 +2352,23 @@ mod tests {
                 }
             }
         }
+        for i in 0..3_001 {
+            let want = model.get(&key(i)).cloned();
+            for db in all {
+                assert_eq!(db.get(key(i)).unwrap(), want, "{i}");
+            }
+        }
         assert!(cached.memory().block_cache_blocks() > 0);
         assert_eq!(plain.memory().block_cache_blocks(), 0);
+        // A paged index keeps a quarter of the handles (partitions of four).
+        let (whole, top) = (cached.memory(), paged.memory());
+        assert!(
+            top.run_index_bytes() * 3 < whole.run_index_bytes(),
+            "{} of {}",
+            top.run_index_bytes(),
+            whole.run_index_bytes()
+        );
+        assert!(tight.memory().block_cache_bytes() <= 16 * 1024);
     }
 
     /// With the block cache disabled, every lookup reads its block.

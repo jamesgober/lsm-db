@@ -178,6 +178,52 @@ fn bench_get_rotating(c: &mut Criterion) {
     });
 }
 
+/// Point reads with the run's index read through the block cache in
+/// partitions (`LsmConfig::cache_index`): a hot read
+/// (`get_hit_cached_index`, against `get_hit_from_run`), a stride over
+/// 1,000,000 keys with the default cache (`get_rotating_1m_cached_index`,
+/// against `get_rotating_1m`), and the same stride with a 256 KiB cache, a
+/// fraction of the index, with the index held whole and paged
+/// (`get_rotating_1m_cache_256k`, `get_rotating_1m_cache_256k_cached_index`).
+fn bench_get_cached_index(c: &mut Criterion) {
+    let n = 10_000;
+    let (_dir, db) = one_run(n, LsmConfig::new().cache_index(true));
+    c.bench_function("get_hit_cached_index", |b| {
+        let mut i = 0u32;
+        b.iter(|| {
+            i = (i + 1) % n;
+            black_box(db.get(black_box(key(i))).expect("get"));
+        });
+    });
+    drop(db);
+    let n = 1_000_000;
+    for (name, config) in [
+        (
+            "get_rotating_1m_cached_index",
+            LsmConfig::new().cache_index(true),
+        ),
+        (
+            "get_rotating_1m_cache_256k",
+            LsmConfig::new().block_cache_capacity(256 << 10),
+        ),
+        (
+            "get_rotating_1m_cache_256k_cached_index",
+            LsmConfig::new()
+                .block_cache_capacity(256 << 10)
+                .cache_index(true),
+        ),
+    ] {
+        let (_dir, db) = one_run(n, config);
+        c.bench_function(name, |b| {
+            let mut i = 0u32;
+            b.iter(|| {
+                i = (i + 7_919) % n;
+                black_box(db.get(black_box(key(i))).expect("get"));
+            });
+        });
+    }
+}
+
 /// Point reads spread over four stores sharing one block cache that holds
 /// them all (`get_shared_cache_4_stores`), and over four stores with a
 /// cache each of a quarter the size (`get_own_caches_4_stores`): every read
@@ -221,6 +267,7 @@ criterion_group!(
     bench_get_uncached,
     bench_get_rotating,
     bench_get_shared_cache,
+    bench_get_cached_index,
     bench_scan,
     bench_negative_lookup_many_runs,
     bench_flush

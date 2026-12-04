@@ -17,7 +17,7 @@
 > Complete reference for every public item in `lsm-db`, with parameter notes and
 > runnable examples.
 >
-> **Status: `1.10.0`, stable. API frozen until 2.0.** The surface below is frozen
+> **Status: `1.11.0`, stable. API frozen until 2.0.** The surface below is frozen
 > — no breaking change — over a multi-run engine with background compaction, a
 > block cache, optional crash-safe writes (`durability`), and optional
 > bloom-filtered point reads (`bloom`). The on-disk format is frozen for the 1.x
@@ -709,6 +709,8 @@ Tier-2 tuning parameters, passed to [`Lsm::open_with`](#lsmopen_with). Build wit
 | `.block_cache(cache: &BlockCache) -> LsmConfig` | Since 1.10. Use a [`BlockCache`](#blockcache) shared with other engines instead of a cache of the engine's own. Undoes an earlier `.block_cache_capacity`. Consumes and returns `self`. |
 | `.shared_block_cache(&self) -> Option<&BlockCache>` | Since 1.10. The shared cache `.block_cache` named, if any. |
 | `.block_cache_capacity_bytes(&self) -> usize` | Read the block-cache capacity: the shared cache's when one is named. |
+| `.cache_index(on: bool) -> LsmConfig` | Since 1.11. Hold each run's block index in the block cache, in partitions of 64 handles, with a top level in memory, instead of whole for the run's life. Off by default; ignored with a zero-capacity cache. Consumes and returns `self`. |
+| `.cache_index_enabled(&self) -> bool` | Since 1.11. Whether `.cache_index` is on. |
 
 The capacity counts key and value bytes only, not per-entry bookkeeping, so peak
 resident memory is somewhat higher than the configured number. A capacity of `0`
@@ -744,6 +746,20 @@ repeated over a working set reads no file when its pairs lie in those blocks.
 The blocks after the first are read from the file and not cached, so a long
 scan does not push the working set out.
 Since 1.10 several engines can share one cache: see [`BlockCache`](#blockcache).
+Since 1.11 the cache can hold the runs' block indexes too
+(`.cache_index(true)`). A run's index has a handle per 4 KiB data block (its
+last key, place, and checksum), so held whole it grows with the data, at about
+2 to 3% of the data's size for keys of a few dozen bytes. With the setting on,
+a run keeps a top level of one entry per 64 handles (the last key, where the
+64 records lie in the run file, and a CRC32C of them taken at open, when the
+whole index is read and checked against the footer's checksum) and reads a
+partition through the cache when a lookup or scan needs it. A partition read
+from the file is checked against that CRC32C, so a byte changed since open is
+an `Error::Corruption`. A partition is cached on its first read, not its
+second, and survives three sweeps of the eviction hand to a data block's one,
+so the data blocks a walk reads go first; the rest of a scan reads partitions
+it does not find in the cache without caching them, as it does data blocks.
+The run files are the same either way.
 
 ```rust
 use lsm_db::LsmConfig;
@@ -957,12 +973,12 @@ holds, not what the allocator has taken from the system, which can be more.
 | `memtable_bytes()` | The write buffer's heap: the chunks its keys and values are copied into (4 KiB at first, growing to 256 KiB; a key or value of 32 KiB or more has an allocation of its own), and 40 to 50 bytes per record for the sorted order. Falls to zero at each flush. |
 | `memtable_capacity()` | The flush threshold, in key and value bytes. `memtable_bytes` can pass it by the chunks' unused ends, the per-record overhead, and the dead bytes overwrites leave until the buffer compacts them. |
 | `memtable_reserved_bytes()` | Since 1.8. The heap the write buffer has allocated but not yet filled: unused room in its record vectors, and chunks left spare when it compacted overwritten values. Zero after a flush. |
-| `block_cache_blocks()` | Decoded blocks in the block cache. |
+| `block_cache_blocks()` | Decoded blocks in the block cache, with the index partitions it holds under `cache_index`. |
 | `block_cache_bytes()` | The bytes the cache charges its blocks; never above its capacity. |
 | `block_cache_capacity()` | The block cache's capacity. |
 | `block_cache_shared()` | Since 1.10. Whether the block cache is a [`BlockCache`](#blockcache) shared with other engines. The three block-cache figures are then the whole cache's, the same in each engine sharing it: count them once when adding engines up. |
 | `runs()` | Sorted runs in the live set. |
-| `run_index_bytes()` | The live runs' block indexes: one entry per data block, with its last key. |
+| `run_index_bytes()` | The live runs' block indexes: one entry per data block, with its last key. Since 1.11, with `cache_index`, the top levels only (one entry per 64 blocks); the partitions are counted in the block cache figures. |
 | `run_filter_bytes()` | The live runs' bloom filters (`bloom`; 0 without it). |
 | `retired_runs()` | Runs a compaction removed that a read in progress still holds. Each closes, and its file is deleted, when the last such read returns. |
 | `retired_bytes()` | The retired runs' indexes and filters. |
