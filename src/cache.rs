@@ -20,7 +20,7 @@
 //! Only point lookups populate the cache. Sequential scans and compaction read
 //! each block once and would only pollute it, so they bypass it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use crate::record::Record;
@@ -31,6 +31,13 @@ pub(crate) type DecodedBlock = Vec<(Vec<u8>, Record)>;
 /// Most shards. A small power of two keeps the shard-select mask cheap while
 /// spreading contention across reader threads.
 const MAX_SHARDS: usize = 16;
+
+/// Capacity per remembered first miss: the admission window holds about as
+/// many blocks as the shard could cache.
+const ADMIT_BYTES_PER_KEY: usize = 4 * 1024;
+
+/// Fewest first misses a shard remembers.
+const MIN_ADMIT_WINDOW: usize = 16;
 
 /// Smallest share of the capacity a shard gets: a small cache has fewer
 /// shards rather than shards too small to hold a block.
@@ -80,6 +87,11 @@ struct Shard {
     /// Sum of the resident blocks' charges; never above `budget`.
     bytes: usize,
     budget: usize,
+    /// Blocks that missed once lately, oldest first, at most `window`: a
+    /// second miss within the window admits the block.
+    missed: HashSet<BlockKey>,
+    missed_order: VecDeque<BlockKey>,
+    window: usize,
 }
 
 impl Shard {
@@ -90,7 +102,28 @@ impl Shard {
             hand: 0,
             bytes: 0,
             budget,
+            missed: HashSet::new(),
+            missed_order: VecDeque::new(),
+            window: (budget / ADMIT_BYTES_PER_KEY).max(MIN_ADMIT_WINDOW),
         }
+    }
+
+    /// Whether a block that just missed should be cached: true when it
+    /// missed once already within the window. A first miss is remembered;
+    /// past the window the oldest is forgotten. (A key admitted stays in the
+    /// queue until its turn, so the window is approximate.)
+    fn admit(&mut self, key: BlockKey) -> bool {
+        if self.missed.remove(&key) {
+            return true;
+        }
+        while self.missed_order.len() >= self.window {
+            if let Some(old) = self.missed_order.pop_front() {
+                let _ = self.missed.remove(&old);
+            }
+        }
+        let _ = self.missed.insert(key);
+        self.missed_order.push_back(key);
+        false
     }
 
     /// The largest block this shard caches: a quarter of its budget, or a
@@ -180,6 +213,21 @@ impl BlockCache {
         Arc::new(BlockCache { shards, enabled })
     }
 
+    /// Whether a block that just missed is cached now: on its second miss
+    /// within the admission window (a window of about one remembered block per
+    /// 4 KiB of capacity). A block read once, as in a walk over a store larger
+    /// than the cache, is searched where it lies and never decoded for the
+    /// cache, and the blocks read again stay. Always false when disabled.
+    pub(crate) fn admit(&self, key: BlockKey) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        self.shard(key)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .admit(key)
+    }
+
     /// Fetch a cached block, marking it recently used.
     pub(crate) fn get(&self, key: BlockKey) -> Option<Arc<DecodedBlock>> {
         if !self.enabled {
@@ -249,6 +297,28 @@ mod tests {
         c.insert(key(1, 0), Arc::clone(&b), charge(&b));
         let got = c.get(key(1, 0)).expect("hit");
         assert_eq!(got[0].0, vec![7]);
+    }
+
+    /// A block is admitted on its second miss within the window; a first
+    /// miss is forgotten once the window has moved past it.
+    #[test]
+    fn test_admits_a_block_on_its_second_miss() {
+        let c = BlockCache::new(1 << 20);
+        assert!(!c.admit(key(1, 0)), "a first miss is remembered only");
+        assert!(c.admit(key(1, 0)), "a second miss admits");
+        assert!(!c.admit(key(1, 0)), "admitting forgets the miss");
+
+        // One shard at this size: its window is a block per 4 KiB.
+        let window = (1 << 20) / ADMIT_BYTES_PER_KEY;
+        assert!(!c.admit(key(9, 0)));
+        for i in 0..window as u32 {
+            let _ = c.admit(key(2, i));
+        }
+        assert!(!c.admit(key(9, 0)), "a miss past the window is forgotten");
+        assert!(
+            !BlockCache::new(0).admit(key(1, 0)),
+            "a disabled cache admits nothing"
+        );
     }
 
     #[test]

@@ -85,9 +85,18 @@ shows on cold lookups and working sets larger than the cache.)
 
 The block cache (on by default, 8 MiB) keeps decoded run blocks so a repeat point
 lookup over a hot working set does no I/O, checksum, or parse. A CI-enforced test
-asserts that a second lookup of the same key reads **zero** data blocks, while a
+asserts that a repeat lookup of the same key reads **zero** data blocks, while a
 lookup with the cache disabled reads one. The cache is shared across runs and
 uses sharded CLOCK eviction.
+
+Since 1.6 a lookup that misses the cache searches the block it read in place
+and copies out only the record found; the block is decoded into the cache on
+its second miss within a window of recent misses. On 1,000,000 keys read in a
+stride (several times the default cache), a lookup takes about 3.5 µs against
+10 to 16 µs before, and about 3.3 µs against 8.2 µs with the cache off
+(`benches/lsm_bench.rs`: `get_rotating_1m`, `get_uncached_100k`). A hit is
+unchanged at about 0.2 µs. The CI test now asserts zero block reads on the
+third lookup of a key.
 
 ---
 
