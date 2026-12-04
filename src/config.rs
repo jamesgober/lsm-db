@@ -3,7 +3,11 @@
 //! [`LsmConfig`] is the Tier-2 tuning surface. The Tier-1 entry point
 //! [`Lsm::open`](crate::Lsm::open) uses [`LsmConfig::default`], so most callers
 //! never name this type. Reach for it when the default write-buffer size does
-//! not suit the workload.
+//! not suit the workload. [`BlockCache`] is a block cache several engines can
+//! share, so a process with many stores bounds their cached blocks with one
+//! number.
+
+use std::sync::Arc;
 
 /// Default memtable capacity: 4 MiB of live key and value bytes.
 ///
@@ -46,7 +50,97 @@ pub struct LsmConfig {
     memtable_capacity: usize,
     compaction_trigger: usize,
     block_cache_capacity: usize,
+    /// A cache shared with other engines, used instead of one of
+    /// `block_cache_capacity` bytes.
+    shared_cache: Option<BlockCache>,
 }
+
+/// A block cache that several engines share.
+///
+/// By default each [`Lsm`](crate::Lsm) builds a block cache of its own, of
+/// [`LsmConfig::block_cache_capacity`] bytes, so a process with many stores
+/// holds one cache per store. Build one `BlockCache` and pass it to each
+/// store's [`LsmConfig::block_cache`] instead, and the stores' cached blocks
+/// together stay within its capacity: a busy store takes the room an idle one
+/// leaves. Run ids are unique in the process, so stores never read each
+/// other's blocks, and a store's blocks leave the cache when it closes.
+///
+/// The handle is cheap to clone; clones are the same cache. Two handles are
+/// equal when they are the same cache.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use lsm_db::{BlockCache, Lsm, LsmConfig};
+///
+/// let cache = BlockCache::new(32 * 1024 * 1024);
+/// let (a, b) = (tempfile::tempdir()?, tempfile::tempdir()?);
+/// let accounts = Lsm::open_with(a.path(), LsmConfig::new().block_cache(&cache))?;
+/// let content = Lsm::open_with(b.path(), LsmConfig::new().block_cache(&cache))?;
+/// accounts.put(b"k", b"v")?;
+/// content.put(b"k", b"w")?;
+/// assert_eq!(cache.capacity(), 32 * 1024 * 1024);
+/// assert!(cache.bytes() <= cache.capacity());
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct BlockCache {
+    inner: Arc<crate::cache::BlockCache>,
+}
+
+impl BlockCache {
+    /// A cache holding at most `capacity_bytes` of decoded blocks, each
+    /// charged the memory its decoded form holds. `0` makes a cache that
+    /// holds nothing.
+    #[must_use]
+    pub fn new(capacity_bytes: usize) -> Self {
+        BlockCache {
+            inner: crate::cache::BlockCache::new_shared(capacity_bytes),
+        }
+    }
+
+    /// The capacity, in bytes.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    /// The bytes the cached blocks are charged now, over every store using
+    /// the cache; never above [`capacity`](Self::capacity). Takes each of the
+    /// cache's shard locks in turn.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.inner.usage().0
+    }
+
+    /// The blocks cached now, over every store using the cache.
+    #[must_use]
+    pub fn blocks(&self) -> usize {
+        self.inner.usage().1
+    }
+
+    pub(crate) fn inner(&self) -> &Arc<crate::cache::BlockCache> {
+        &self.inner
+    }
+}
+
+impl std::fmt::Debug for BlockCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockCache")
+            .field("capacity", &self.capacity())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for BlockCache {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Eq for BlockCache {}
 
 impl LsmConfig {
     /// Start from the default configuration.
@@ -164,14 +258,48 @@ impl LsmConfig {
     /// // Disable the cache.
     /// assert_eq!(LsmConfig::new().block_cache_capacity(0).block_cache_capacity_bytes(), 0);
     /// ```
+    ///
+    /// A cache named by [`block_cache`](Self::block_cache) before this call
+    /// is no longer used: the engine builds a cache of its own.
     #[inline]
     #[must_use]
     pub fn block_cache_capacity(mut self, bytes: usize) -> Self {
         self.block_cache_capacity = bytes;
+        self.shared_cache = None;
         self
     }
 
-    /// The configured block-cache capacity, in bytes.
+    /// Use `cache`, shared with other engines, instead of a block cache of
+    /// the engine's own. Since 1.10. A later
+    /// [`block_cache_capacity`](Self::block_cache_capacity) call builds a
+    /// cache of the engine's own again.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_db::{BlockCache, LsmConfig};
+    /// let cache = BlockCache::new(64 << 20);
+    /// let config = LsmConfig::new().block_cache(&cache);
+    /// assert_eq!(config.block_cache_capacity_bytes(), 64 << 20);
+    /// assert_eq!(config.shared_block_cache(), Some(&cache));
+    /// ```
+    #[inline]
+    #[must_use]
+    pub fn block_cache(mut self, cache: &BlockCache) -> Self {
+        self.shared_cache = Some(cache.clone());
+        self
+    }
+
+    /// The shared cache [`block_cache`](Self::block_cache) named, if any.
+    /// Since 1.10.
+    #[inline]
+    #[must_use]
+    pub fn shared_block_cache(&self) -> Option<&BlockCache> {
+        self.shared_cache.as_ref()
+    }
+
+    /// The configured block-cache capacity, in bytes: the shared cache's
+    /// when [`block_cache`](Self::block_cache) named one.
     ///
     /// # Examples
     ///
@@ -185,7 +313,10 @@ impl LsmConfig {
     #[inline]
     #[must_use]
     pub fn block_cache_capacity_bytes(&self) -> usize {
-        self.block_cache_capacity
+        match &self.shared_cache {
+            Some(cache) => cache.capacity(),
+            None => self.block_cache_capacity,
+        }
     }
 }
 
@@ -197,6 +328,7 @@ impl Default for LsmConfig {
             memtable_capacity: DEFAULT_MEMTABLE_CAPACITY,
             compaction_trigger: DEFAULT_COMPACTION_TRIGGER,
             block_cache_capacity: DEFAULT_BLOCK_CACHE_CAPACITY,
+            shared_cache: None,
         }
     }
 }
@@ -218,6 +350,26 @@ mod tests {
     fn test_builder_overrides_capacity() {
         let c = LsmConfig::new().memtable_capacity(123);
         assert_eq!(c.memtable_capacity_bytes(), 123);
+    }
+
+    /// The last of `block_cache` and `block_cache_capacity` decides; handles
+    /// are equal only when they are the same cache.
+    #[test]
+    fn test_shared_cache_and_own_capacity_last_call_wins() {
+        let cache = BlockCache::new(1 << 20);
+        let shared = LsmConfig::new().block_cache_capacity(5).block_cache(&cache);
+        assert_eq!(shared.shared_block_cache(), Some(&cache));
+        assert_eq!(shared.block_cache_capacity_bytes(), 1 << 20);
+        let own = shared.clone().block_cache_capacity(7);
+        assert_eq!(own.shared_block_cache(), None);
+        assert_eq!(own.block_cache_capacity_bytes(), 7);
+        assert_eq!(cache.clone(), cache);
+        assert_ne!(BlockCache::new(1 << 20), cache);
+        assert_ne!(
+            shared,
+            LsmConfig::new().block_cache(&BlockCache::new(1 << 20))
+        );
+        assert_eq!((cache.bytes(), cache.blocks()), (0, 0));
     }
 
     #[test]

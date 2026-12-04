@@ -85,8 +85,11 @@ struct Engine {
     /// The last error a background compaction produced, if any.
     last_error: Mutex<Option<Error>>,
     /// Shared cache of decoded data blocks, consulted by point lookups across
-    /// every run.
+    /// every run: the engine's own, or one shared with other engines.
     cache: Arc<BlockCache>,
+    /// The write buffer's bound: the configured capacity until
+    /// [`Lsm::set_memtable_capacity`] changes it.
+    memtable_capacity: AtomicUsize,
     /// Runs compaction removed from the live set, for [`Lsm::memory`] to
     /// count those a read still holds. Pruned of the closed ones at each
     /// compaction and each report.
@@ -280,8 +283,12 @@ impl Lsm {
             return Err(Error::corruption("manifest names a run twice"));
         }
 
-        // Shared block cache for point lookups, sized from the config.
-        let cache = BlockCache::new(config.block_cache_capacity_bytes());
+        // The block cache: one shared with other engines, or the engine's own
+        // sized from the config.
+        let cache = match config.shared_block_cache() {
+            Some(shared) => Arc::clone(shared.inner()),
+            None => BlockCache::new(config.block_cache_capacity_bytes()),
+        };
 
         // Open the live runs in recency order, attaching each run's bloom filter
         // from its sidecar (a no-op without the `bloom` feature, and a tolerated
@@ -361,6 +368,7 @@ impl Lsm {
         let mut memtable = MemTable::new();
         durability.replay(&mut memtable)?;
 
+        let memtable_capacity = config.memtable_capacity_bytes();
         let engine = Arc::new(Engine {
             dir,
             config,
@@ -375,6 +383,7 @@ impl Lsm {
             cond: Condvar::new(),
             last_error: Mutex::new(None),
             cache,
+            memtable_capacity: AtomicUsize::new(memtable_capacity),
             retired: Mutex::new(Vec::new()),
             compaction_bytes: AtomicUsize::new(0),
             #[cfg(test)]
@@ -814,6 +823,40 @@ impl Lsm {
         self.engine.memory()
     }
 
+    /// Change the write buffer's capacity while the engine runs. Since 1.10.
+    ///
+    /// The buffer is flushed to a run whenever a write leaves it at or over
+    /// `bytes`, as with [`LsmConfig::memtable_capacity`]; if it is already at
+    /// or over `bytes`, this call flushes it before returning. A process that
+    /// shares one memory figure among several stores calls this to give each
+    /// its part as stores open and close.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`flush`](Self::flush), when it flushes. The new
+    /// capacity is in effect either way.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = tempfile::tempdir()?;
+    /// let db = lsm_db::Lsm::open(dir.path())?;
+    /// db.put(b"key", vec![0u8; 100_000])?;
+    /// db.set_memtable_capacity(64 * 1024)?;
+    /// assert_eq!(db.memory().memtable_capacity(), 64 * 1024);
+    /// assert_eq!(db.memory().memtable_entries(), 0, "flushed");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_memtable_capacity(&self, bytes: usize) -> Result<()> {
+        self.engine
+            .memtable_capacity
+            .store(bytes, Ordering::Relaxed);
+        let mut inner = self.engine.write_guard();
+        self.engine.maybe_flush(&mut inner)
+    }
+
     /// Close the database: stop the background compactor and flush the
     /// in-memory buffer, returning any error the flush hits.
     ///
@@ -1037,7 +1080,7 @@ impl Engine {
     /// Flush if the buffer has reached the configured capacity.
     fn maybe_flush(&self, inner: &mut Inner) -> Result<()> {
         if !inner.memtable.is_empty()
-            && inner.memtable.approx_size() >= self.config.memtable_capacity_bytes()
+            && inner.memtable.approx_size() >= self.memtable_capacity.load(Ordering::Relaxed)
         {
             self.flush_locked(inner)?;
         }
@@ -1129,8 +1172,9 @@ impl Engine {
     /// front and on reference-counted run files (see module docs).
     fn memory(&self) -> MemoryUsage {
         let mut usage = MemoryUsage {
-            memtable_capacity: self.config.memtable_capacity_bytes(),
-            block_cache_capacity: self.config.block_cache_capacity_bytes(),
+            memtable_capacity: self.memtable_capacity.load(Ordering::Relaxed),
+            block_cache_capacity: self.cache.capacity(),
+            block_cache_shared: self.cache.is_shared(),
             ..MemoryUsage::default()
         };
         {
@@ -2021,6 +2065,157 @@ mod tests {
                 + released.run_filter_bytes()
                 + released.memtable_reserved_bytes()
         );
+    }
+
+    /// Two stores sharing one block cache: each reads its own values for the
+    /// same keys once their blocks are cached, the cache holds both stores'
+    /// blocks within its capacity, and closing a store takes its blocks out.
+    #[cfg(feature = "bloom")]
+    #[test]
+    fn test_stores_share_a_block_cache() {
+        use crate::sstable::block_reads;
+
+        let cache = crate::BlockCache::new(1 << 20);
+        let config = || LsmConfig::new().block_cache(&cache);
+        let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = Lsm::open_with(dirs.0.path(), config()).unwrap();
+        let b = Lsm::open_with(dirs.1.path(), config()).unwrap();
+        for i in 0..2_000u32 {
+            a.put(format!("k{i:05}"), format!("a{i}")).unwrap();
+            b.put(format!("k{i:05}"), format!("b{i}")).unwrap();
+        }
+        a.flush().unwrap();
+        b.flush().unwrap();
+        for _ in 0..3 {
+            for i in (0..2_000u32).step_by(97) {
+                let key = format!("k{i:05}");
+                assert_eq!(a.get(&key).unwrap().unwrap(), format!("a{i}").into_bytes());
+                assert_eq!(b.get(&key).unwrap().unwrap(), format!("b{i}").into_bytes());
+            }
+        }
+        block_reads::reset();
+        for i in (0..2_000u32).step_by(97) {
+            let key = format!("k{i:05}");
+            assert_eq!(a.get(&key).unwrap().unwrap(), format!("a{i}").into_bytes());
+            assert_eq!(b.get(&key).unwrap().unwrap(), format!("b{i}").into_bytes());
+        }
+        assert_eq!(block_reads::count(), 0, "both stores read from the cache");
+
+        let (both, blocks) = (cache.bytes(), cache.blocks());
+        assert!(both > 0 && both <= cache.capacity());
+        for memory in [a.memory(), b.memory()] {
+            assert!(memory.block_cache_shared());
+            assert_eq!(memory.block_cache_capacity(), 1 << 20);
+            assert_eq!(
+                memory.block_cache_blocks(),
+                blocks,
+                "the whole cache's figures"
+            );
+        }
+        drop(a);
+        assert!(
+            cache.blocks() > 0 && cache.blocks() < blocks,
+            "a's blocks left"
+        );
+        for i in (0..2_000u32).step_by(97) {
+            let key = format!("k{i:05}");
+            assert_eq!(b.get(&key).unwrap().unwrap(), format!("b{i}").into_bytes());
+        }
+        drop(b);
+        assert_eq!((cache.bytes(), cache.blocks()), (0, 0));
+
+        // A store of its own does not report a shared cache.
+        let (_d, own) = db();
+        assert!(!own.memory().block_cache_shared());
+    }
+
+    /// Many stores sharing a small cache never hold more than its capacity
+    /// together, and a compaction drops its inputs' blocks from it.
+    #[test]
+    fn test_a_shared_cache_bounds_every_store() {
+        let cache = crate::BlockCache::new(256 * 1024);
+        let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+        let stores: Vec<_> = dirs
+            .iter()
+            .map(|d| {
+                Lsm::open_with(
+                    d.path(),
+                    LsmConfig::new()
+                        .block_cache(&cache)
+                        .compaction_trigger(usize::MAX),
+                )
+                .unwrap()
+            })
+            .collect();
+        for (n, store) in stores.iter().enumerate() {
+            for run in 0..2u32 {
+                let mut batch = Batch::new();
+                for i in 0..5_000u32 {
+                    batch.put(format!("k{i:06}"), format!("{n}-{run}-{i}"));
+                }
+                store.write(batch).unwrap();
+                store.flush().unwrap();
+            }
+        }
+        for _ in 0..2 {
+            for (n, store) in stores.iter().enumerate() {
+                for i in (0..5_000u32).step_by(7) {
+                    let got = store.get(format!("k{i:06}")).unwrap().unwrap();
+                    assert_eq!(got, format!("{n}-1-{i}").into_bytes());
+                }
+                assert!(cache.bytes() <= cache.capacity());
+            }
+        }
+        // Store 0's blocks read last, so the cache holds them now.
+        for _ in 0..2 {
+            for i in (0..5_000u32).step_by(7) {
+                let _ = stores[0].get(format!("k{i:06}")).unwrap();
+            }
+        }
+        let before = cache.blocks();
+        assert!(before > 0);
+        stores[0].compact_now().unwrap();
+        assert!(cache.blocks() < before, "the inputs' blocks left the cache");
+        assert!(cache.bytes() <= cache.capacity());
+    }
+
+    /// The write buffer's capacity changes at run time: lowering it below
+    /// what the buffer holds flushes now, and later writes flush at the new
+    /// bound.
+    #[test]
+    fn test_set_memtable_capacity_flushes_at_the_new_bound() {
+        let (_d, db) = db_no_autocompact();
+        for i in 0..1_000u32 {
+            db.put(format!("k{i:05}"), [0u8; 100]).unwrap();
+        }
+        assert_eq!(db.memory().memtable_entries(), 1_000);
+        assert_eq!(db.run_count(), 0);
+
+        db.set_memtable_capacity(16 * 1024).unwrap();
+        assert_eq!(db.memory().memtable_capacity(), 16 * 1024);
+        assert_eq!(db.memory().memtable_entries(), 0);
+        assert_eq!(db.run_count(), 1);
+
+        for i in 0..1_000u32 {
+            db.put(format!("j{i:05}"), [0u8; 100]).unwrap();
+            assert!(db.memory().memtable_bytes() < 64 * 1024);
+        }
+        assert!(db.run_count() >= 5, "{}", db.run_count());
+
+        // Raising it lets the buffer grow; nothing is flushed by the call.
+        db.flush().unwrap();
+        db.set_memtable_capacity(1 << 20).unwrap();
+        let runs = db.run_count();
+        for i in 0..1_000u32 {
+            db.put(format!("m{i:05}"), [0u8; 100]).unwrap();
+        }
+        assert_eq!(db.run_count(), runs);
+        assert_eq!(db.memory().memtable_entries(), 1_000);
+        for i in (0..1_000u32).step_by(50) {
+            assert!(db.get(format!("k{i:05}")).unwrap().is_some());
+            assert!(db.get(format!("j{i:05}")).unwrap().is_some());
+            assert!(db.get(format!("m{i:05}")).unwrap().is_some());
+        }
     }
 
     /// A scan reads the first block of each run through the block cache:

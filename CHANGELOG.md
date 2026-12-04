@@ -18,6 +18,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.10.0] - 2026-12-04
+
+Several engines can share one block cache, and the write buffer's capacity can change while the engine runs. The on-disk format is unchanged.
+
+### Added
+
+- `BlockCache`: a block cache that several engines share, with `new`, `capacity`, `bytes`, and `blocks`. `LsmConfig::block_cache(&cache)` makes an engine use it instead of a cache of its own, and `LsmConfig::shared_block_cache` returns it. The stores' cached blocks together stay within its capacity. Run ids are unique in the process, so stores never read each other's blocks; a run's blocks leave a shared cache when the run closes, so a closed store leaves nothing behind.
+- `Lsm::set_memtable_capacity(bytes)`: the write buffer's capacity at run time. It flushes the buffer before returning when the buffer already holds at least `bytes`.
+- `MemoryUsage::block_cache_shared`: whether the block cache is shared, in which case its figures are the whole cache's.
+
+### Changed
+
+- `LsmConfig::block_cache_capacity` after `block_cache` builds a cache of the engine's own again, and `block_cache_capacity_bytes` reports a shared cache's capacity when one is named.
+- Measured against 1.9.0 on the same machine, runs interleaved: a point read and a put into the buffer take the same time as before, within the run-to-run spread. Reads over four stores sharing one 64 MiB cache take 341 to 486 ns against 378 to 436 ns with a 16 MiB cache each.
+
+### Tests
+
+- Two stores sharing a cache read their own values for the same keys from it, report the whole cache's figures, and take their blocks out when they close (the test fails when a closing run leaves its blocks behind). Four stores sharing a 256 KiB cache stay within it, and a compaction drops its inputs' blocks.
+- Lowering the write buffer's capacity below what it holds flushes it at once; later writes flush at the new bound, and raising it lets the buffer grow.
+
+---
+
 ## [1.9.0] - 2026-12-04
 
 A scan reads the first block it needs from each run through the block cache. The API and the on-disk format are unchanged.
@@ -648,7 +670,8 @@ Initial scaffold and repository bootstrap. No lsm-db logic yet &mdash; this rele
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.10.0...HEAD
+[1.10.0]: https://github.com/jamesgober/lsm-db/compare/v1.9.0...v1.10.0
 [1.9.0]: https://github.com/jamesgober/lsm-db/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/jamesgober/lsm-db/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/jamesgober/lsm-db/compare/v1.6.0...v1.7.0

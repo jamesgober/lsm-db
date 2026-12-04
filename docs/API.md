@@ -17,7 +17,7 @@
 > Complete reference for every public item in `lsm-db`, with parameter notes and
 > runnable examples.
 >
-> **Status: `1.9.0`, stable. API frozen until 2.0.** The surface below is frozen
+> **Status: `1.10.0`, stable. API frozen until 2.0.** The surface below is frozen
 > — no breaking change — over a multi-run engine with background compaction, a
 > block cache, optional crash-safe writes (`durability`), and optional
 > bloom-filtered point reads (`bloom`). The on-disk format is frozen for the 1.x
@@ -56,7 +56,9 @@
     - [`Lsm::rebuild_manifest`](#lsmrebuild_manifest)
     - [`Lsm::take_compaction_error`](#lsmtake_compaction_error)
     - [`Lsm::memory`](#lsmmemory)
+    - [`Lsm::set_memtable_capacity`](#lsmset_memtable_capacity)
   - [`LsmConfig`](#lsmconfig)
+  - [`BlockCache`](#blockcache)
   - [`DEFAULT_MEMTABLE_CAPACITY`](#default_memtable_capacity)
   - [`DEFAULT_COMPACTION_TRIGGER`](#default_compaction_trigger)
   - [`DEFAULT_BLOCK_CACHE_CAPACITY`](#default_block_cache_capacity)
@@ -658,6 +660,34 @@ println!("engine heap: {} bytes", memory.total_bytes());
 
 ---
 
+#### `Lsm::set_memtable_capacity`
+
+```rust
+pub fn set_memtable_capacity(&self, bytes: usize) -> Result<()>
+```
+
+Since 1.10. Change the write buffer's capacity while the engine runs. A write
+that leaves the buffer at or over the capacity flushes it, as with
+[`LsmConfig::memtable_capacity`](#lsmconfig); when the buffer already holds at
+least `bytes`, this call flushes it before it returns. The new capacity is in
+effect even when that flush fails, and the error is returned. A process that
+splits one memory figure among several stores calls it to give each store its
+part as stores open and close.
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let dir = tempfile::tempdir()?;
+let db = lsm_db::Lsm::open(dir.path())?;
+db.put(b"key", vec![0u8; 100_000])?;
+db.set_memtable_capacity(64 * 1024)?;
+assert_eq!(db.memory().memtable_capacity(), 64 * 1024);
+assert_eq!(db.memory().memtable_entries(), 0); // flushed
+# Ok(())
+# }
+```
+
+---
+
 ### `LsmConfig`
 
 ```rust
@@ -675,8 +705,10 @@ Tier-2 tuning parameters, passed to [`Lsm::open_with`](#lsmopen_with). Build wit
 | `.memtable_capacity_bytes(&self) -> usize` | Read the configured capacity. |
 | `.compaction_trigger(runs: usize) -> LsmConfig` | Set the run count that triggers a background compaction. Values below `2` become `2`. Consumes and returns `self`. |
 | `.compaction_trigger_runs(&self) -> usize` | Read the configured trigger. |
-| `.block_cache_capacity(bytes: usize) -> LsmConfig` | Set the block-cache capacity, in bytes of decoded blocks. `0` disables the cache. Consumes and returns `self`. |
-| `.block_cache_capacity_bytes(&self) -> usize` | Read the configured block-cache capacity. |
+| `.block_cache_capacity(bytes: usize) -> LsmConfig` | Set the capacity of the engine's own block cache, in bytes of decoded blocks. `0` disables the cache. Undoes an earlier `.block_cache`. Consumes and returns `self`. |
+| `.block_cache(cache: &BlockCache) -> LsmConfig` | Since 1.10. Use a [`BlockCache`](#blockcache) shared with other engines instead of a cache of the engine's own. Undoes an earlier `.block_cache_capacity`. Consumes and returns `self`. |
+| `.shared_block_cache(&self) -> Option<&BlockCache>` | Since 1.10. The shared cache `.block_cache` named, if any. |
+| `.block_cache_capacity_bytes(&self) -> usize` | Read the block-cache capacity: the shared cache's when one is named. |
 
 The capacity counts key and value bytes only, not per-entry bookkeeping, so peak
 resident memory is somewhat higher than the configured number. A capacity of `0`
@@ -711,6 +743,7 @@ cache, admitted on its second miss like a point lookup's, so a short scan
 repeated over a working set reads no file when its pairs lie in those blocks.
 The blocks after the first are read from the file and not cached, so a long
 scan does not push the working set out.
+Since 1.10 several engines can share one cache: see [`BlockCache`](#blockcache).
 
 ```rust
 use lsm_db::LsmConfig;
@@ -863,6 +896,48 @@ assert_eq!(reverse, vec![b"c".to_vec(), b"b".to_vec(), b"a".to_vec()]);
 
 ---
 
+### `BlockCache`
+
+```rust
+#[derive(Clone)]
+pub struct BlockCache { /* private fields */ }
+```
+
+Since 1.10. A block cache several engines share. By default each engine builds
+a cache of its own, so a process with many stores holds one cache per store.
+Build one `BlockCache` and pass it to each store's
+[`LsmConfig::block_cache`](#lsmconfig): the stores' cached blocks together stay
+within its capacity, and a busy store takes the room an idle one leaves. Run ids
+are unique in the process, so stores never read each other's blocks, and a
+store's blocks leave the cache when its runs close (when the store closes, or a
+compaction removes them). Clones are the same cache; two handles are equal when
+they are the same cache.
+
+| Method | Description |
+|---|---|
+| `BlockCache::new(capacity_bytes: usize) -> BlockCache` | A cache of at most `capacity_bytes` of decoded blocks, charged as an engine's own cache charges them. `0` holds nothing. |
+| `.capacity(&self) -> usize` | The capacity, in bytes. |
+| `.bytes(&self) -> usize` | The bytes its blocks are charged now, over every store using it; never above the capacity. Takes each shard's lock in turn. |
+| `.blocks(&self) -> usize` | The blocks it holds now, over every store using it. |
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use lsm_db::{BlockCache, Lsm, LsmConfig};
+
+let cache = BlockCache::new(32 * 1024 * 1024);
+let (a, b) = (tempfile::tempdir()?, tempfile::tempdir()?);
+let accounts = Lsm::open_with(a.path(), LsmConfig::new().block_cache(&cache))?;
+let content = Lsm::open_with(b.path(), LsmConfig::new().block_cache(&cache))?;
+accounts.put(b"k", b"v")?;
+content.put(b"k", b"w")?;
+assert!(cache.bytes() <= cache.capacity());
+assert!(accounts.memory().block_cache_shared());
+# Ok(())
+# }
+```
+
+---
+
 ### `MemoryUsage`
 
 ```rust
@@ -885,13 +960,14 @@ holds, not what the allocator has taken from the system, which can be more.
 | `block_cache_blocks()` | Decoded blocks in the block cache. |
 | `block_cache_bytes()` | The bytes the cache charges its blocks; never above its capacity. |
 | `block_cache_capacity()` | The block cache's capacity. |
+| `block_cache_shared()` | Since 1.10. Whether the block cache is a [`BlockCache`](#blockcache) shared with other engines. The three block-cache figures are then the whole cache's, the same in each engine sharing it: count them once when adding engines up. |
 | `runs()` | Sorted runs in the live set. |
 | `run_index_bytes()` | The live runs' block indexes: one entry per data block, with its last key. |
 | `run_filter_bytes()` | The live runs' bloom filters (`bloom`; 0 without it). |
 | `retired_runs()` | Runs a compaction removed that a read in progress still holds. Each closes, and its file is deleted, when the last such read returns. |
 | `retired_bytes()` | The retired runs' indexes and filters. |
 | `compaction_bytes()` | A running compaction's filter and output buffers; 0 when none runs. |
-| `total_bytes()` | The sum of the byte figures. |
+| `total_bytes()` | The sum of the byte figures; with a shared block cache it counts the whole cache. |
 
 The write-ahead log of the `durability` feature holds no buffer beyond one
 record frame per writing thread, so it has no figure.

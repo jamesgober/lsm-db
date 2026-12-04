@@ -20,6 +20,7 @@ pub struct MemoryUsage {
     pub(crate) block_cache_blocks: usize,
     pub(crate) block_cache_bytes: usize,
     pub(crate) block_cache_capacity: usize,
+    pub(crate) block_cache_shared: bool,
     pub(crate) runs: usize,
     pub(crate) run_index_bytes: usize,
     pub(crate) run_filter_bytes: usize,
@@ -83,6 +84,15 @@ impl MemoryUsage {
         self.block_cache_capacity
     }
 
+    /// Whether the block cache is a [`BlockCache`](crate::BlockCache) shared
+    /// with other engines. Since 1.10. Its figures are then the whole
+    /// cache's, the same in every engine sharing it, so a caller adding up
+    /// several engines counts them once.
+    #[must_use]
+    pub const fn block_cache_shared(&self) -> bool {
+        self.block_cache_shared
+    }
+
     /// Sorted runs in the live set.
     #[must_use]
     pub const fn runs(&self) -> usize {
@@ -125,6 +135,7 @@ impl MemoryUsage {
     }
 
     /// The sum of the byte figures: the heap the engine holds, estimated.
+    /// With a shared block cache it counts the whole cache.
     #[must_use]
     pub const fn total_bytes(&self) -> usize {
         self.memtable_bytes
