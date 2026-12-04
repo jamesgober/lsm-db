@@ -2023,6 +2023,121 @@ mod tests {
         );
     }
 
+    /// A scan reads the first block of each run through the block cache:
+    /// once it is cached, a repeat scan that stays in that block reads no
+    /// data block. A long scan caches at most its first block per run.
+    #[cfg(feature = "bloom")]
+    #[test]
+    fn test_short_scans_start_from_the_block_cache() {
+        use crate::sstable::block_reads;
+
+        let (_d, db) = db(); // default config: 8 MiB block cache
+        for i in 0..2_000u32 {
+            db.put(format!("k{i:05}"), b"value").unwrap();
+        }
+        db.flush().unwrap();
+        let from = || (Bound::Included(b"k01000".to_vec()), Bound::Unbounded);
+        // Admitted on its second miss, as a point lookup's block.
+        for _ in 0..2 {
+            block_reads::reset();
+            assert_eq!(db.scan_limit(from(), 1).unwrap().len(), 1);
+            assert_eq!(block_reads::count(), 1);
+        }
+        block_reads::reset();
+        let keys: Vec<_> = db.scan_limit(from(), 1).unwrap().map(|(k, _)| k).collect();
+        assert_eq!(keys, vec![b"k01000".to_vec()]);
+        assert_eq!(block_reads::count(), 0, "served from the block cache");
+
+        let before = db.memory().block_cache_blocks();
+        for _ in 0..3 {
+            assert_eq!(db.scan(..).unwrap().len(), 2_000);
+        }
+        assert!(db.memory().block_cache_blocks() <= before + 1);
+    }
+
+    /// Scans give the pairs a sorted map holds, whether their first blocks
+    /// come from the block cache or are read for the scan alone: every kind
+    /// of bound, keys present and absent, overwrites and deletions across
+    /// runs, each scan repeated so its blocks are cached.
+    #[test]
+    fn test_scans_match_with_and_without_the_block_cache() {
+        use std::collections::BTreeMap;
+
+        let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let cached = Lsm::open(dirs.0.path()).unwrap();
+        let plain =
+            Lsm::open_with(dirs.1.path(), LsmConfig::new().block_cache_capacity(0)).unwrap();
+        let key = |i: u32| format!("k{i:05}").into_bytes();
+        let mut model = BTreeMap::new();
+        for run in 0..4u32 {
+            for i in (run..3_000).step_by(3) {
+                let _ = model.insert(key(i), format!("v{run}-{i}").into_bytes());
+            }
+            for i in (run * 7..3_000).step_by(29) {
+                let _ = model.remove(&key(i));
+            }
+        }
+        for i in (0..3_000).step_by(11) {
+            let _ = model.insert(key(i), b"in the buffer".to_vec());
+        }
+        for db in [&cached, &plain] {
+            for run in 0..4u32 {
+                for i in (run..3_000).step_by(3) {
+                    db.put(key(i), format!("v{run}-{i}")).unwrap();
+                }
+                for i in (run * 7..3_000).step_by(29) {
+                    db.delete(key(i)).unwrap();
+                }
+                db.flush().unwrap();
+            }
+            for i in (0..3_000).step_by(11) {
+                db.put(key(i), b"in the buffer").unwrap();
+            }
+        }
+        let points = [0, 1, 7, 500, 1_001, 1_500, 2_999, 3_000, 9_999];
+        let bound = |kind: u8, i: u32| match kind {
+            0 => Bound::Included(key(i)),
+            1 => Bound::Excluded(key(i)),
+            _ => Bound::Unbounded,
+        };
+        for _ in 0..3 {
+            for &lo in &points {
+                for &hi in &points {
+                    for lk in 0..3 {
+                        for hk in 0..3 {
+                            let range = (bound(lk, lo), bound(hk, hi));
+                            let valid = match (&range.0, &range.1) {
+                                (Bound::Unbounded, _) | (_, Bound::Unbounded) => true,
+                                (Bound::Excluded(a), Bound::Excluded(b)) => a < b,
+                                (
+                                    Bound::Included(a) | Bound::Excluded(a),
+                                    Bound::Included(b) | Bound::Excluded(b),
+                                ) => a <= b,
+                            };
+                            let want: Vec<_> = if valid {
+                                model
+                                    .range(range.clone())
+                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            for db in [&cached, &plain] {
+                                let got: Vec<_> = db.scan(range.clone()).unwrap().collect();
+                                assert_eq!(got, want, "{range:?}");
+                                let got: Vec<_> =
+                                    db.scan_limit(range.clone(), 7).unwrap().collect();
+                                assert_eq!(got[..], want[..want.len().min(7)], "{range:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cached.memory().block_cache_blocks() > 0);
+        assert_eq!(plain.memory().block_cache_blocks(), 0);
+    }
+
     /// With the block cache disabled, every lookup reads its block.
     #[cfg(feature = "bloom")]
     #[test]

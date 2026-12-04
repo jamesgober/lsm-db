@@ -351,18 +351,72 @@ impl SsTable {
     }
 
     /// A cursor that starts at the first block that can hold a key at or
-    /// after `start`, found in the block index without reading a block. The
-    /// entries of that block below `start` still come out first; the caller
-    /// skips them.
+    /// after `start`, found in the block index. That first block is read
+    /// through the shared block cache as a point lookup's is (served when
+    /// cached, admitted on a second miss), and the cursor starts inside it at
+    /// the first key not below `start`; the blocks after it are read
+    /// uncached, so a long scan does not push hot blocks out. An entry equal
+    /// to an excluded `start` still comes out; the caller skips it. Without a
+    /// cache, the first block is read when the cursor is first used, and its
+    /// entries below `start` come out first.
     pub(crate) fn cursor_from(&self, start: Bound<&[u8]>) -> RunCursor<'_> {
         let mut cursor = RunCursor::new(self);
-        cursor.next_block = match start {
-            Bound::Included(key) | Bound::Excluded(key) => {
-                self.index.partition_point(|h| h.last_key.as_slice() < key)
-            }
-            Bound::Unbounded => 0,
+        let (first, key) = match start {
+            Bound::Included(key) | Bound::Excluded(key) => (
+                self.index.partition_point(|h| h.last_key.as_slice() < key),
+                Some(key),
+            ),
+            Bound::Unbounded => (0, None),
         };
+        cursor.next_block = first;
+        let Some(cache) = &self.cache else {
+            return cursor;
+        };
+        if first >= self.index.len() {
+            return cursor;
+        }
+        let block = self.first_block(cache, first).and_then(|block| {
+            cursor.check_block(block.as_ref())?;
+            Ok(block)
+        });
+        match block {
+            Ok(block) => {
+                let at = key.map_or(0, |key| {
+                    block.as_ref().partition_point(|(k, _)| k.as_slice() < key)
+                });
+                cursor.block = match block {
+                    FirstBlock::Shared(block) => Entries::Shared(block, at),
+                    FirstBlock::Read(mut entries) => {
+                        drop(entries.drain(..at));
+                        Entries::Owned(entries.into_iter())
+                    }
+                };
+                cursor.next_block = first + 1;
+            }
+            Err(e) => cursor.error = Some(e),
+        }
         cursor
+    }
+
+    /// Block `i` for the start of a scan: from the cache, or read and then
+    /// cached when it misses a second time (as [`lookup`](Self::lookup)).
+    fn first_block(&self, cache: &BlockCache, i: usize) -> Result<FirstBlock> {
+        let cache_key = BlockKey {
+            run_id: self.run_id,
+            block_idx: i as u32,
+        };
+        if let Some(block) = cache.get(cache_key) {
+            return Ok(FirstBlock::Shared(block));
+        }
+        let bytes = self.read_checked(i)?;
+        let block = decode_block(&bytes)?;
+        if !cache.admit(cache_key) {
+            return Ok(FirstBlock::Read(block));
+        }
+        let block = Arc::new(block);
+        let charge = crate::cache::charge_of(&block);
+        cache.insert(cache_key, Arc::clone(&block), charge);
+        Ok(FirstBlock::Shared(block))
     }
 }
 
@@ -381,6 +435,45 @@ impl Drop for SsTable {
     }
 }
 
+/// The first block of a scan: shared with the block cache, or read for the
+/// scan alone.
+enum FirstBlock {
+    Shared(Arc<DecodedBlock>),
+    Read(DecodedBlock),
+}
+
+impl AsRef<DecodedBlock> for FirstBlock {
+    fn as_ref(&self) -> &DecodedBlock {
+        match self {
+            FirstBlock::Shared(block) => block,
+            FirstBlock::Read(block) => block,
+        }
+    }
+}
+
+/// The entries a cursor takes from its current block.
+#[derive(Debug)]
+enum Entries {
+    /// A block read for this cursor alone.
+    Owned(std::vec::IntoIter<(Vec<u8>, Record)>),
+    /// A block the cache holds, from the entry at the index on; each entry
+    /// taken is copied out.
+    Shared(Arc<DecodedBlock>, usize),
+}
+
+impl Entries {
+    fn next(&mut self) -> Option<(Vec<u8>, Record)> {
+        match self {
+            Entries::Owned(entries) => entries.next(),
+            Entries::Shared(block, at) => {
+                let entry = block.get(*at)?.clone();
+                *at += 1;
+                Some(entry)
+            }
+        }
+    }
+}
+
 /// A peeking cursor over a run's entries, reading one block at a time.
 ///
 /// Block read or decode errors are captured and surfaced through
@@ -390,7 +483,7 @@ impl Drop for SsTable {
 pub(crate) struct RunCursor<'a> {
     table: &'a SsTable,
     next_block: usize,
-    block: std::vec::IntoIter<(Vec<u8>, Record)>,
+    block: Entries,
     peeked: Option<(Vec<u8>, Record)>,
     error: Option<Error>,
 }
@@ -400,7 +493,7 @@ impl<'a> RunCursor<'a> {
         RunCursor {
             table,
             next_block: 0,
-            block: Vec::new().into_iter(),
+            block: Entries::Owned(Vec::new().into_iter()),
             peeked: None,
             error: None,
         }
@@ -419,14 +512,13 @@ impl<'a> RunCursor<'a> {
             if self.next_block >= self.table.index.len() {
                 return; // exhausted
             }
-            match self
-                .table
-                .read_block(self.next_block)
-                .and_then(|entries| self.check_block(entries))
-            {
+            match self.table.read_block(self.next_block).and_then(|entries| {
+                self.check_block(&entries)?;
+                Ok(entries)
+            }) {
                 Ok(entries) => {
                     self.next_block += 1;
-                    self.block = entries.into_iter();
+                    self.block = Entries::Owned(entries.into_iter());
                 }
                 Err(e) => {
                     self.error = Some(e);
@@ -442,7 +534,7 @@ impl<'a> RunCursor<'a> {
     /// inside it. A merge relies on every source being in order; without
     /// this a run whose blocks overlap (each with a valid checksum) would
     /// make it emit keys out of order.
-    fn check_block(&self, entries: DecodedBlock) -> Result<DecodedBlock> {
+    fn check_block(&self, entries: &DecodedBlock) -> Result<()> {
         let i = self.next_block;
         let last = entries.last().map(|(k, _)| k.as_slice());
         if last != Some(self.table.index[i].last_key.as_slice()) {
@@ -460,7 +552,7 @@ impl<'a> RunCursor<'a> {
                 ));
             }
         }
-        Ok(entries)
+        Ok(())
     }
 
     /// The key of the next entry, or `None` if exhausted or errored.
