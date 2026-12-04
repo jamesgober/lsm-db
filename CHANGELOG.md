@@ -18,6 +18,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.8.0] - 2026-12-04
+
+The write buffer copies keys and values into large chunks instead of holding two allocations per record. The on-disk format is unchanged.
+
+### Added
+
+- `MemoryUsage::memtable_reserved_bytes`: the heap the write buffer has allocated but not yet filled (unused room in its vectors, spare chunks after it compacts overwritten values). Zero after a flush. `total_bytes` includes it.
+
+### Changed
+
+- The write buffer copies each key and value into chunks (4 KiB at first, growing to 256 KiB) and orders its records with a B+ tree whose records and nodes live in three vectors, each node keeping its keys' first eight bytes side by side. A key or value of 32 KiB or more has an allocation of its own. A buffer of any size is a few dozen allocations instead of two per record plus the map's nodes, and a flush frees them together.
+- Overwriting a key with a value no longer than the old one writes it in place. A longer value leaves the old bytes dead until they pass half of the chunks' bytes, when the live records are copied to fresh chunks: the chunks stay within about twice the live bytes whatever the write pattern.
+- A single put or delete no longer copies its key and value into new allocations before buffering them.
+- `memtable_bytes` counts the chunks and about 40 to 50 bytes per record for the order.
+- Measured against 1.7.0 on the same machine: 100,000 puts into an empty buffer take about half the time (27 ms before, 14 to 16 ms now); 20,000 rewrites of 4 KiB values over 64 keys take a third (3.2 ms before, 1.1 ms now); a read the buffer answers takes 190 to 270 ns instead of 290 ns; 120,000 puts through flushes take 71 ms instead of 82 ms; batched puts are about 9% faster. A store's first put after an open or a flush costs about 0.4 us more, for its first chunk. On Linux, a write loop through 3,659 flushes held 3 MB less resident memory on glibc (19.7 MB on average instead of 22.7 MB) and 1.2 MB less on musl (12.6 MB instead of 13.8 MB); neither version grew over the run.
+
+### Tests
+
+- A property test checks the buffer against a sorted map through puts, deletes, overwrites, compactions, and flushes: point reads of present and absent keys, the whole order, ranges with every kind of bound, and prefix scans, with keys that tie in their first eight bytes or are prefixes of one another.
+- A fuzz target (`fuzz/fuzz_targets/write_buffer.rs`) runs the same comparison through the public API, with batches, limited scans, and flushes.
+- A stress test has three readers look up keys while a writer rewrites them with values that move, compact, and cross the own-allocation length; every value read must be whole and no older than one read before.
+
+---
+
 ## [1.7.0] - 2026-12-04
 
 The engine reports what it holds in memory. The on-disk format is unchanged.
@@ -608,7 +632,8 @@ Initial scaffold and repository bootstrap. No lsm-db logic yet &mdash; this rele
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/jamesgober/lsm-db/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/jamesgober/lsm-db/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/jamesgober/lsm-db/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/jamesgober/lsm-db/compare/v1.4.1...v1.5.0

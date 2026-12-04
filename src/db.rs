@@ -908,21 +908,21 @@ impl Engine {
         // Reject what the run format cannot store before anything is logged
         // or buffered; otherwise the write would succeed and the flushed run
         // would later read back as corrupt.
-        format::check_lengths(key, format::Entry::Value(value))?;
-        let record = Record::Value(value.to_vec());
+        let entry = format::Entry::Value(value);
+        format::check_lengths(key, entry)?;
         let mut inner = self.write_guard();
         // Durably log the write before it is acknowledged, then buffer it.
-        inner.durability.log_one(key, &record)?;
-        inner.memtable.apply(key.to_vec(), record);
+        inner.durability.log_one(key, entry)?;
+        inner.memtable.apply(key, entry);
         self.maybe_flush(&mut inner)
     }
 
     fn delete(&self, key: &[u8]) -> Result<()> {
-        format::check_lengths(key, format::Entry::Tombstone)?;
-        let record = Record::Tombstone;
+        let entry = format::Entry::Tombstone;
+        format::check_lengths(key, entry)?;
         let mut inner = self.write_guard();
-        inner.durability.log_one(key, &record)?;
-        inner.memtable.apply(key.to_vec(), record);
+        inner.durability.log_one(key, entry)?;
+        inner.memtable.apply(key, entry);
         self.maybe_flush(&mut inner)
     }
 
@@ -945,8 +945,8 @@ impl Engine {
         let mut inner = self.write_guard();
         // The whole batch is logged as one record, so it is recovered atomically.
         inner.durability.log_batch(&ops)?;
-        for (key, record) in ops {
-            inner.memtable.apply(key, record);
+        for (key, record) in &ops {
+            inner.memtable.apply(key, record.as_entry());
         }
         self.maybe_flush(&mut inner)
     }
@@ -955,8 +955,8 @@ impl Engine {
         let runs = {
             let inner = self.read_guard();
             match inner.memtable.get(key) {
-                Some(Record::Value(value)) => return Ok(Some(value.clone())),
-                Some(Record::Tombstone) => return Ok(None),
+                Some(format::Entry::Value(value)) => return Ok(Some(value.to_vec())),
+                Some(format::Entry::Tombstone) => return Ok(None),
                 None => inner.runs.clone(),
             }
         };
@@ -992,9 +992,9 @@ impl Engine {
             // of them, and the buffer entries after it are not needed.
             let mut mem: Vec<(Vec<u8>, Record)> = Vec::new();
             let mut values = 0;
-            for (key, record) in inner.memtable.range(start, end) {
-                mem.push((key.clone(), record.clone()));
-                if matches!(record, Record::Value(_)) {
+            for (key, entry) in inner.memtable.range(start, end) {
+                mem.push((key.to_vec(), Record::from(entry)));
+                if !entry.is_tombstone() {
                     values += 1;
                     if values == limit {
                         break;
@@ -1079,7 +1079,7 @@ impl Engine {
         crate::fault::check("sync manifest directory")?;
         crate::fault::sync_dir(&self.dir)?;
         inner.runs = new_runs;
-        let _ = inner.memtable.take();
+        inner.memtable.clear();
 
         // The flushed writes are now durable in the run, so the log that held
         // them can be emptied; recovery replays only writes since this flush.
@@ -1097,8 +1097,8 @@ impl Engine {
     fn write_run(&self, memtable: &MemTable, tmp: &Path, final_path: &Path) -> Result<SsTable> {
         let mut writer = SsTableWriter::create(tmp)?;
         let mut filter = bloom::builder(memtable.len());
-        for (key, record) in memtable.iter() {
-            writer.push(key, record)?;
+        for (key, entry) in memtable.iter() {
+            writer.push(key, entry)?;
             filter.add(key);
         }
         crate::fault::check("write flushed run")?;
@@ -1137,6 +1137,7 @@ impl Engine {
             let inner = self.read_guard();
             usage.memtable_entries = inner.memtable.len();
             usage.memtable_bytes = inner.memtable.heap_bytes();
+            usage.memtable_reserved_bytes = inner.memtable.reserved_bytes();
             usage.runs = inner.runs.len();
             for run in &inner.runs {
                 usage.run_index_bytes += run.index_bytes();
@@ -1228,7 +1229,7 @@ impl Engine {
             let mut since = 0u32;
             for item in Merge::new(Vec::new(), cursors) {
                 let (key, value) = item?;
-                writer.push(&key, &Record::Value(value))?;
+                writer.push(&key, format::Entry::Value(&value))?;
                 filter.add(&key);
                 since += 1;
                 if since == 1024 {
@@ -1990,6 +1991,7 @@ mod tests {
         }
         let flushed = db.memory();
         assert_eq!(flushed.memtable_bytes(), 0);
+        assert_eq!(flushed.memtable_reserved_bytes(), 0);
         assert_eq!(flushed.runs(), 3);
         assert!(flushed.run_index_bytes() > 0);
         assert_eq!(flushed.block_cache_blocks(), 3, "{flushed:?}");
@@ -2015,7 +2017,9 @@ mod tests {
         assert_eq!(released.retired_bytes(), 0);
         assert_eq!(
             released.total_bytes(),
-            released.run_index_bytes() + released.run_filter_bytes()
+            released.run_index_bytes()
+                + released.run_filter_bytes()
+                + released.memtable_reserved_bytes()
         );
     }
 
