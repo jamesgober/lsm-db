@@ -17,7 +17,7 @@
 > Complete reference for every public item in `lsm-db`, with parameter notes and
 > runnable examples.
 >
-> **Status: `1.6.0`, stable. API frozen until 2.0.** The surface below is frozen
+> **Status: `1.7.0`, stable. API frozen until 2.0.** The surface below is frozen
 > — no breaking change — over a multi-run engine with background compaction, a
 > block cache, optional crash-safe writes (`durability`), and optional
 > bloom-filtered point reads (`bloom`). The on-disk format is frozen for the 1.x
@@ -55,12 +55,14 @@
     - [`Lsm::close`](#lsmclose)
     - [`Lsm::rebuild_manifest`](#lsmrebuild_manifest)
     - [`Lsm::take_compaction_error`](#lsmtake_compaction_error)
+    - [`Lsm::memory`](#lsmmemory)
   - [`LsmConfig`](#lsmconfig)
   - [`DEFAULT_MEMTABLE_CAPACITY`](#default_memtable_capacity)
   - [`DEFAULT_COMPACTION_TRIGGER`](#default_compaction_trigger)
   - [`DEFAULT_BLOCK_CACHE_CAPACITY`](#default_block_cache_capacity)
   - [`Batch`](#batch)
   - [`Scan`](#scan)
+  - [`MemoryUsage`](#memoryusage)
   - [`Error` & `Result`](#error--result)
   - [`prelude`](#prelude)
   - [`format`](#format)
@@ -627,6 +629,35 @@ assert_eq!(next, vec![b"d".to_vec()]);
 
 ---
 
+#### `Lsm::memory`
+
+```rust
+pub fn memory(&self) -> MemoryUsage
+```
+
+Since 1.7. What the engine holds in memory now, as a [`MemoryUsage`](#memoryusage):
+the write buffer, the block cache, the live runs' block indexes and bloom
+filters, runs a read still holds after a compaction removed them, and the run a
+compaction is building. It takes the engine's read lock briefly and each
+block-cache shard's lock in turn, so a metrics loop can poll it.
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let dir = tempfile::tempdir()?;
+let db = lsm_db::Lsm::open(dir.path())?;
+db.put(b"k", b"v")?;
+assert_eq!(db.memory().memtable_entries(), 1);
+db.flush()?;
+let memory = db.memory();
+assert_eq!(memory.memtable_bytes(), 0);
+assert_eq!(memory.runs(), 1);
+println!("engine heap: {} bytes", memory.total_bytes());
+# Ok(())
+# }
+```
+
+---
+
 ### `LsmConfig`
 
 ```rust
@@ -672,7 +703,9 @@ configured bytes. Since 1.6 a block enters the cache on its second miss within
 a window of recent misses (about one per 4 KiB of capacity): a lookup that
 misses searches the block it read where it lies and copies out only the record
 found, so a walk over a store larger than the cache does not decode every block
-it reads, and blocks read again are cached as before.
+it reads, and blocks read again are cached as before. Since 1.7 a compaction
+drops the blocks of the runs it removed from the cache as it finishes, rather
+than leaving them to age out.
 
 ```rust
 use lsm_db::LsmConfig;
@@ -822,6 +855,40 @@ assert_eq!(reverse, vec![b"c".to_vec(), b"b".to_vec(), b"a".to_vec()]);
 # Ok(())
 # }
 ```
+
+---
+
+### `MemoryUsage`
+
+```rust
+#[non_exhaustive]
+pub struct MemoryUsage { /* private fields */ }
+```
+
+Since 1.7. What an engine holds in memory, from [`Lsm::memory`](#lsmmemory).
+`Copy`, compared by value, and `Default` (all zero). Byte figures are heap
+estimates: the keys, values, and bits a structure holds plus a fixed allowance
+per entry for its container and the allocator. They count what the engine
+holds, not what the allocator has taken from the system, which can be more.
+
+| Method | What it reports |
+|---|---|
+| `memtable_entries()` | Records in the write buffer. |
+| `memtable_bytes()` | The write buffer's heap: its key and value bytes and about 100 bytes per record. Falls to zero at each flush. |
+| `memtable_capacity()` | The flush threshold, in key and value bytes. `memtable_bytes` can pass it by the per-record allowance. |
+| `block_cache_blocks()` | Decoded blocks in the block cache. |
+| `block_cache_bytes()` | The bytes the cache charges its blocks; never above its capacity. |
+| `block_cache_capacity()` | The block cache's capacity. |
+| `runs()` | Sorted runs in the live set. |
+| `run_index_bytes()` | The live runs' block indexes: one entry per data block, with its last key. |
+| `run_filter_bytes()` | The live runs' bloom filters (`bloom`; 0 without it). |
+| `retired_runs()` | Runs a compaction removed that a read in progress still holds. Each closes, and its file is deleted, when the last such read returns. |
+| `retired_bytes()` | The retired runs' indexes and filters. |
+| `compaction_bytes()` | A running compaction's filter and output buffers; 0 when none runs. |
+| `total_bytes()` | The sum of the byte figures. |
+
+The write-ahead log of the `durability` feature holds no buffer beyond one
+record frame per writing thread, so it has no figure.
 
 ---
 

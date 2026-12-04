@@ -120,6 +120,18 @@ pub(crate) struct SsTable {
     /// Unique id for this run, used as the high half of its block-cache keys.
     run_id: u64,
     obsolete: AtomicBool,
+    /// The heap `index` holds, estimated once at open: see [`index_heap`].
+    index_heap: usize,
+}
+
+/// The heap an index holds, estimated: its handles, and each handle's last
+/// key with 16 bytes for the allocator's own overhead.
+fn index_heap(index: &[BlockHandle]) -> usize {
+    index
+        .iter()
+        .fold(std::mem::size_of_val(index), |sum, handle| {
+            sum + handle.last_key.capacity() + 16
+        })
 }
 
 impl SsTable {
@@ -172,9 +184,12 @@ impl SsTable {
             before_index,
         )?;
         let entry_count = footer.entry_count;
+        let mut index = index;
+        index.shrink_to_fit();
         Ok(SsTable {
             file,
             path: path.to_path_buf(),
+            index_heap: index_heap(&index),
             index,
             entry_count,
             filter: None,
@@ -243,6 +258,24 @@ impl SsTable {
     #[inline]
     pub(crate) fn might_contain(&self, key: &[u8]) -> bool {
         self.filter.as_ref().is_none_or(|f| f.might_contain(key))
+    }
+
+    /// The heap the run's index holds, estimated (see [`index_heap`]).
+    #[inline]
+    pub(crate) fn index_bytes(&self) -> usize {
+        self.index_heap
+    }
+
+    /// The heap the run's bloom filter holds; 0 when it has none.
+    #[inline]
+    pub(crate) fn filter_bytes(&self) -> usize {
+        self.filter.as_ref().map_or(0, RunFilter::heap_bytes)
+    }
+
+    /// The run's id: the high half of its block-cache keys.
+    #[inline]
+    pub(crate) fn run_id(&self) -> u64 {
+        self.run_id
     }
 
     /// Mark the run as superseded; its file is removed when the last [`SsTable`]
@@ -462,6 +495,8 @@ pub(crate) struct SsTableWriter {
     block_buf: Vec<u8>,
     block_last_key: Vec<u8>,
     index: Vec<BlockHandle>,
+    /// The heap `index` holds so far, as [`index_heap`] counts it.
+    index_heap: usize,
     entry_count: u64,
 }
 
@@ -484,8 +519,18 @@ impl SsTableWriter {
             block_buf: Vec::with_capacity(TARGET_BLOCK_SIZE + 256),
             block_last_key: Vec::new(),
             index: Vec::new(),
+            index_heap: 0,
             entry_count: 0,
         })
+    }
+
+    /// The heap the writer holds now: its output buffer, the block being
+    /// built, and the index so far.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.out.capacity()
+            + self.block_buf.capacity()
+            + self.block_last_key.capacity()
+            + self.index_heap
     }
 
     /// Append one entry. Keys must arrive in strictly ascending order.
@@ -527,6 +572,7 @@ impl SsTableWriter {
         self.out
             .write_all(&self.block_buf)
             .map_err(|e| Error::io("write data block", e))?;
+        self.index_heap += std::mem::size_of::<BlockHandle>() + self.block_last_key.len() + 16;
         self.index.push(BlockHandle {
             // Kept in `block_last_key` too: the next push compares with it.
             last_key: self.block_last_key.clone(),
