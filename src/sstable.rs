@@ -422,6 +422,11 @@ impl SsTable {
 
 impl Drop for SsTable {
     fn drop(&mut self) {
+        // A cache shared with other engines outlives this one: take this
+        // run's blocks out of it. An engine's own cache goes with the engine.
+        if let Some(cache) = self.cache.as_ref().filter(|cache| cache.is_shared()) {
+            cache.forget_run(self.run_id);
+        }
         if self.obsolete.load(Ordering::Acquire) {
             // Best effort: the run is already out of the live set, so a failed
             // unlink only leaves a file that the next open will reclaim as an

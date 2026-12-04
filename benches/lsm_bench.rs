@@ -178,6 +178,41 @@ fn bench_get_rotating(c: &mut Criterion) {
     });
 }
 
+/// Point reads spread over four stores sharing one block cache that holds
+/// them all (`get_shared_cache_4_stores`), and over four stores with a
+/// cache each of a quarter the size (`get_own_caches_4_stores`): every read
+/// is a cache hit either way.
+fn bench_get_shared_cache(c: &mut Criterion) {
+    let cache = lsm_db::BlockCache::new(64 << 20);
+    get_over_stores(c, "get_shared_cache_4_stores", || {
+        LsmConfig::new().block_cache(&cache)
+    });
+    get_over_stores(c, "get_own_caches_4_stores", || {
+        LsmConfig::new().block_cache_capacity(16 << 20)
+    });
+}
+
+fn get_over_stores(c: &mut Criterion, name: &str, config: impl Fn() -> LsmConfig) {
+    let n = 50_000;
+    let stores: Vec<_> = (0..4).map(|_| one_run(n, config())).collect();
+    // Twice over every key, so every block is admitted.
+    for _ in 0..2 {
+        for (_, db) in &stores {
+            for i in 0..n {
+                let _ = db.get(key(i)).expect("get");
+            }
+        }
+    }
+    c.bench_function(name, |b| {
+        let mut i = 0u32;
+        b.iter(|| {
+            i = (i + 7_919) % n;
+            let (_, db) = &stores[(i & 3) as usize];
+            black_box(db.get(black_box(key(i))).expect("get"));
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_put,
@@ -185,6 +220,7 @@ criterion_group!(
     bench_get_miss,
     bench_get_uncached,
     bench_get_rotating,
+    bench_get_shared_cache,
     bench_scan,
     bench_negative_lookup_many_runs,
     bench_flush

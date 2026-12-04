@@ -17,8 +17,14 @@
 //! out a shard's whole working set. A capacity of zero disables the cache, and
 //! every lookup decodes directly.
 //!
-//! Only point lookups populate the cache. Sequential scans and compaction read
-//! each block once and would only pollute it, so they bypass it.
+//! Point lookups and the first block a scan reads from each run populate the
+//! cache. The rest of a scan, and compaction, read each block once and would
+//! only pollute it, so they bypass it.
+//!
+//! An engine builds a cache of its own unless its configuration names a
+//! [`crate::BlockCache`] to share with other engines. Run ids are unique in the
+//! process, so engines sharing a cache never share a key; a run dropped from
+//! a shared cache's engine takes its blocks with it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -204,11 +210,14 @@ impl Shard {
 }
 
 /// A sharded, CLOCK-evicting cache of decoded data blocks, shared across all
-/// runs of one engine behind an [`Arc`].
+/// runs of one engine, or of several, behind an [`Arc`].
 #[derive(Debug)]
 pub(crate) struct BlockCache {
     shards: Vec<Mutex<Shard>>,
     enabled: bool,
+    capacity: usize,
+    /// Built for several engines: a run drops its blocks when it closes.
+    shared: bool,
 }
 
 impl BlockCache {
@@ -216,6 +225,16 @@ impl BlockCache {
     /// [`charge_of`] counts them. A capacity of zero returns a disabled cache
     /// that never stores anything.
     pub(crate) fn new(capacity_bytes: usize) -> Arc<Self> {
+        Arc::new(Self::build(capacity_bytes, false))
+    }
+
+    /// A cache for several engines to share: as [`new`](Self::new), and
+    /// each run drops its blocks from it when the run closes.
+    pub(crate) fn new_shared(capacity_bytes: usize) -> Arc<Self> {
+        Arc::new(Self::build(capacity_bytes, true))
+    }
+
+    fn build(capacity_bytes: usize, shared: bool) -> Self {
         let enabled = capacity_bytes > 0;
         let mut shards = MAX_SHARDS;
         while shards > 1 && capacity_bytes / shards < MIN_SHARD_BYTES {
@@ -225,7 +244,22 @@ impl BlockCache {
         let shards = (0..shards)
             .map(|_| Mutex::new(Shard::with_budget(budget)))
             .collect();
-        Arc::new(BlockCache { shards, enabled })
+        BlockCache {
+            shards,
+            enabled,
+            capacity: capacity_bytes,
+            shared,
+        }
+    }
+
+    /// The capacity it was built with, in bytes.
+    pub(crate) const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Whether it was built for several engines to share.
+    pub(crate) const fn is_shared(&self) -> bool {
+        self.shared
     }
 
     /// Whether a block that just missed is cached now: on its second miss

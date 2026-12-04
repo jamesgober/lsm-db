@@ -98,7 +98,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! lsm-db = { version = "1.9", default-features = false, features = ["alloc"] }
+//! lsm-db = { version = "1.10", default-features = false, features = ["alloc"] }
 //! ```
 //!
 //! CRC32C is part of the format, so every build computes identical checksums.
@@ -196,7 +196,8 @@ mod sstable;
 pub use crate::batch::Batch;
 #[cfg(feature = "std")]
 pub use crate::config::{
-    DEFAULT_BLOCK_CACHE_CAPACITY, DEFAULT_COMPACTION_TRIGGER, DEFAULT_MEMTABLE_CAPACITY, LsmConfig,
+    BlockCache, DEFAULT_BLOCK_CACHE_CAPACITY, DEFAULT_COMPACTION_TRIGGER,
+    DEFAULT_MEMTABLE_CAPACITY, LsmConfig,
 };
 #[cfg(feature = "std")]
 pub use crate::db::Lsm;
