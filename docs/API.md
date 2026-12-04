@@ -17,7 +17,7 @@
 > Complete reference for every public item in `lsm-db`, with parameter notes and
 > runnable examples.
 >
-> **Status: `1.8.0`, stable. API frozen until 2.0.** The surface below is frozen
+> **Status: `1.9.0`, stable. API frozen until 2.0.** The surface below is frozen
 > — no breaking change — over a multi-run engine with background compaction, a
 > block cache, optional crash-safe writes (`durability`), and optional
 > bloom-filtered point reads (`bloom`). The on-disk format is frozen for the 1.x
@@ -706,6 +706,11 @@ found, so a walk over a store larger than the cache does not decode every block
 it reads, and blocks read again are cached as before. Since 1.7 a compaction
 drops the blocks of the runs it removed from the cache as it finishes, rather
 than leaving them to age out.
+Since 1.9 a scan reads the first block it needs from each run through the
+cache, admitted on its second miss like a point lookup's, so a short scan
+repeated over a working set reads no file when its pairs lie in those blocks.
+The blocks after the first are read from the file and not cached, so a long
+scan does not push the working set out.
 
 ```rust
 use lsm_db::LsmConfig;

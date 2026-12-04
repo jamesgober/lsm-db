@@ -86,5 +86,51 @@ fn bench_scan_limit(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench_scan_range, bench_scan_limit);
+/// Short scans of 20 keys over four runs of 100,000 keys each, every scan
+/// touching all four: one range again and again (its blocks stay hot), and a
+/// different range each time, a stride apart (more blocks than the default
+/// 8 MiB block cache holds).
+fn bench_scan_short(c: &mut Criterion) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Lsm::open_with(
+        dir.path(),
+        LsmConfig::new()
+            .memtable_capacity(1 << 30)
+            .compaction_trigger(usize::MAX),
+    )
+    .expect("open");
+    const KEYS: u32 = 400_000;
+    for run in 0..4u32 {
+        for i in (run..KEYS).step_by(4) {
+            db.put(format!("k{i:07}"), b"value-payload-of-modest-size")
+                .expect("put");
+        }
+        db.flush().expect("flush");
+    }
+    let from = |i: u32| {
+        (
+            std::ops::Bound::Included(format!("k{i:07}").into_bytes()),
+            std::ops::Bound::Unbounded,
+        )
+    };
+    let mut g = c.benchmark_group("scan_short");
+    g.bench_function("20_in_4_runs_same", |b| {
+        b.iter(|| black_box(db.scan_limit(from(200_000), 20).expect("scan").count()));
+    });
+    let mut n = 0u32;
+    g.bench_function("20_in_4_runs_rotating", |b| {
+        b.iter(|| {
+            n = (n + 7_919) % (KEYS - 20);
+            black_box(db.scan_limit(from(n), 20).expect("scan").count())
+        });
+    });
+    g.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_scan_range,
+    bench_scan_limit,
+    bench_scan_short
+);
 criterion_main!(benches);

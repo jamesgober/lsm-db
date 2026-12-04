@@ -18,6 +18,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.9.0] - 2026-12-04
+
+A scan reads the first block it needs from each run through the block cache. The API and the on-disk format are unchanged.
+
+### Changed
+
+- A scan's first block in each run is read through the block cache as a point lookup's is: served when cached, admitted on its second miss. The scan starts inside that block at the first key in range instead of decoding and skipping the keys before it. The blocks after the first are read from the file and not cached, as before, so a long scan does not push the working set out.
+- Measured against 1.8.0 on the same machine, runs interleaved: 20 pairs from a store of four runs, repeated, take 3.4 to 3.9 us instead of 40 us; 10 pairs of 1,000,000 keys take 1.2 to 1.3 us instead of 7.9 to 11.8 us; 100 pairs over eight runs take 21 us instead of 75 to 204 us. Short scans that miss the cache, full scans, and point reads take the same time as before, within the run-to-run spread.
+
+### Tests
+
+- A short scan reads no block from the file once its first block is admitted, and full scans of a run add at most one block to the cache.
+- Scans and limited scans with every kind of bound give the same pairs with the block cache and without it, over four runs with deletes and buffered writes.
+
+---
+
 ## [1.8.0] - 2026-12-04
 
 The write buffer copies keys and values into large chunks instead of holding two allocations per record. The on-disk format is unchanged.
@@ -632,7 +648,8 @@ Initial scaffold and repository bootstrap. No lsm-db logic yet &mdash; this rele
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.9.0...HEAD
+[1.9.0]: https://github.com/jamesgober/lsm-db/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/jamesgober/lsm-db/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/jamesgober/lsm-db/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/jamesgober/lsm-db/compare/v1.5.0...v1.6.0
