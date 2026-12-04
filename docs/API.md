@@ -17,7 +17,7 @@
 > Complete reference for every public item in `lsm-db`, with parameter notes and
 > runnable examples.
 >
-> **Status: `1.5.0`, stable. API frozen until 2.0.** The surface below is frozen
+> **Status: `1.6.0`, stable. API frozen until 2.0.** The surface below is frozen
 > — no breaking change — over a multi-run engine with background compaction, a
 > block cache, optional crash-safe writes (`durability`), and optional
 > bloom-filtered point reads (`bloom`). The on-disk format is frozen for the 1.x
@@ -668,7 +668,11 @@ disable it. Since 1.4 the capacity bounds bytes: each block is charged the
 memory its decoded form holds, and a block larger than a quarter of a cache
 shard (128 KiB at the default capacity) is not cached. Before 1.4 the capacity
 counted 4 KiB slots, so blocks of large values could hold many times the
-configured bytes.
+configured bytes. Since 1.6 a block enters the cache on its second miss within
+a window of recent misses (about one per 4 KiB of capacity): a lookup that
+misses searches the block it read where it lies and copies out only the record
+found, so a walk over a store larger than the cache does not decode every block
+it reads, and blocks read again are cached as before.
 
 ```rust
 use lsm_db::LsmConfig;

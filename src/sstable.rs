@@ -253,37 +253,37 @@ impl SsTable {
 
     /// Look up `key`, returning its [`Record`] if this run contains it.
     ///
-    /// The single candidate block is served from the shared block cache when one
-    /// is attached, so a repeat lookup over a hot block does no I/O, checksum, or
-    /// parse.
+    /// The single candidate block is served from the shared block cache when
+    /// it is there, so a repeat lookup over a hot block does no I/O, checksum,
+    /// or parse. Otherwise the block is read and checked, and searched where it
+    /// lies: only the entry found is copied out. The block enters the cache,
+    /// decoded, when it misses a second time within the cache's admission
+    /// window (see [`BlockCache::admit`](crate::cache::BlockCache::admit)), so
+    /// a walk over many blocks read once does not pay for decoding them all.
     pub(crate) fn lookup(&self, key: &[u8]) -> Result<Option<Record>> {
         let block_idx = self.index.partition_point(|h| h.last_key.as_slice() < key);
         if block_idx >= self.index.len() {
             return Ok(None);
         }
-        let block = self.cached_block(block_idx)?;
-        Ok(block
-            .iter()
-            .find(|(k, _)| k.as_slice() == key)
-            .map(|(_, r)| r.clone()))
-    }
-
-    /// The decoded block at index `i`, from the cache if present, otherwise read,
-    /// verified, decoded, and inserted. Used by point lookups.
-    fn cached_block(&self, i: usize) -> Result<Arc<DecodedBlock>> {
-        let key = BlockKey {
-            run_id: self.run_id,
-            block_idx: i as u32,
+        let Some(cache) = &self.cache else {
+            return search_in_place(&self.read_checked(block_idx)?, key);
         };
-        if let Some(cache) = &self.cache {
-            if let Some(block) = cache.get(key) {
-                return Ok(block);
-            }
-            let block = Arc::new(self.decode_block_at(i)?);
-            cache.insert(key, Arc::clone(&block), crate::cache::charge_of(&block));
-            return Ok(block);
+        let cache_key = BlockKey {
+            run_id: self.run_id,
+            block_idx: block_idx as u32,
+        };
+        if let Some(block) = cache.get(cache_key) {
+            return Ok(search_decoded(&block, key));
         }
-        Ok(Arc::new(self.decode_block_at(i)?))
+        let bytes = self.read_checked(block_idx)?;
+        if !cache.admit(cache_key) {
+            return search_in_place(&bytes, key);
+        }
+        let block = Arc::new(decode_block(&bytes)?);
+        let found = search_decoded(&block, key);
+        let charge = crate::cache::charge_of(&block);
+        cache.insert(cache_key, block, charge);
+        Ok(found)
     }
 
     /// Read and decode the data block at index `i`, verifying its checksum. This
@@ -295,6 +295,11 @@ impl SsTable {
 
     /// The raw positioned read + checksum + decode for block `i`.
     fn decode_block_at(&self, i: usize) -> Result<DecodedBlock> {
+        decode_block(&self.read_checked(i)?)
+    }
+
+    /// The raw positioned read of block `i`, its checksum verified.
+    fn read_checked(&self, i: usize) -> Result<Vec<u8>> {
         #[cfg(all(test, feature = "bloom"))]
         block_reads::record();
         let handle = &self.index[i];
@@ -304,7 +309,7 @@ impl SsTable {
         if crc32c(&buf) != handle.crc {
             return Err(Error::corruption("data block checksum mismatch"));
         }
-        decode_block(&buf)
+        Ok(buf)
     }
 
     /// A cursor over every entry in the run, in ascending key order.
@@ -589,6 +594,30 @@ fn parse_index(bytes: &[u8], data_end: u64) -> Result<Vec<BlockHandle>> {
         .collect()
 }
 
+/// The record of `key` in a decoded block.
+fn search_decoded(block: &DecodedBlock, key: &[u8]) -> Option<Record> {
+    block
+        .iter()
+        .find(|(k, _)| k.as_slice() == key)
+        .map(|(_, r)| r.clone())
+}
+
+/// The record of `key` in the checked data block `bytes`, parsed in place up
+/// to the first key at or past it: nothing is copied but the record found.
+/// Bounds and key order are validated as far as the parse goes, as
+/// [`decode_block`] validates them for the whole block.
+fn search_in_place(bytes: &[u8], key: &[u8]) -> Result<Option<Record>> {
+    for item in BlockEntries::new(bytes) {
+        let (k, entry) = item?;
+        match k.cmp(key) {
+            std::cmp::Ordering::Less => {}
+            std::cmp::Ordering::Equal => return Ok(Some(Record::from(entry))),
+            std::cmp::Ordering::Greater => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
 /// Decode a data block into its entries, validating bounds and ordering.
 fn decode_block(bytes: &[u8]) -> Result<DecodedBlock> {
     let mut entries = Vec::new();
@@ -662,6 +691,71 @@ mod tests {
         let t = SsTable::open(&path).unwrap();
         assert_eq!(count(&t), 1);
         assert_eq!(t.lookup(b"key").unwrap(), Some(val(b"value")));
+    }
+
+    /// The in-place search answers what the decoded block answers, for
+    /// every key in it, between its keys, and before and after them.
+    #[test]
+    fn test_in_place_search_matches_the_decoded_block() {
+        let mut entries: Vec<(Vec<u8>, Record)> = Vec::new();
+        for i in 0..200u32 {
+            let key = format!("k{:05}", i * 2).into_bytes();
+            let record = if i % 9 == 0 {
+                Record::Tombstone
+            } else {
+                Record::Value(vec![i as u8; (i % 17) as usize])
+            };
+            entries.push((key, record));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.sst");
+        let refs: Vec<(&[u8], Record)> = entries
+            .iter()
+            .map(|(k, r)| (k.as_slice(), r.clone()))
+            .collect();
+        write_run(&path, &refs);
+        let t = SsTable::open(&path).unwrap();
+        for i in 0..t.index.len() {
+            let bytes = t.read_checked(i).unwrap();
+            let block = decode_block(&bytes).unwrap();
+            let mut probes: Vec<Vec<u8>> = vec![Vec::new(), b"k".to_vec(), b"z".to_vec()];
+            for (key, _) in &block {
+                probes.push(key.clone());
+                let mut after = key.clone();
+                after.push(0);
+                probes.push(after);
+            }
+            for probe in probes {
+                assert_eq!(
+                    search_in_place(&bytes, &probe).unwrap(),
+                    search_decoded(&block, &probe),
+                    "{probe:?}"
+                );
+            }
+        }
+    }
+
+    /// A block whose keys are out of order fails the in-place search when
+    /// the search reaches the bad pair, as decoding it fails.
+    #[test]
+    fn test_in_place_search_refuses_unordered_keys() {
+        let mut bytes = Vec::new();
+        for key in [&b"b"[..], b"a"] {
+            bytes.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(key);
+            bytes.push(0); // a value record
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.push(b'v');
+        }
+        assert!(decode_block(&bytes).is_err());
+        // Stops at "b", before the bad pair.
+        assert_eq!(search_in_place(&bytes, b"a").unwrap(), None);
+        // Passes "b" and reaches "a" after it.
+        assert!(search_in_place(&bytes, b"c").is_err());
+        assert_eq!(
+            search_in_place(&bytes, b"b").unwrap(),
+            Some(Record::Value(b"v".to_vec()))
+        );
     }
 
     #[test]

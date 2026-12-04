@@ -1841,9 +1841,13 @@ mod tests {
         db.put(b"k", b"v").unwrap();
         db.flush().unwrap();
 
-        block_reads::reset();
-        assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
-        assert!(block_reads::count() >= 1, "cold lookup reads its block");
+        // A block enters the cache on its second miss: the first lookup
+        // reads it, the second reads it and caches it.
+        for _ in 0..2 {
+            block_reads::reset();
+            assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
+            assert!(block_reads::count() >= 1, "a cold lookup reads its block");
+        }
 
         block_reads::reset();
         assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));

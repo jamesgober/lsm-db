@@ -134,11 +134,57 @@ fn bench_flush(c: &mut Criterion) {
     });
 }
 
+/// One run of `n` keys written in batches and flushed once.
+fn one_run(n: u32, config: LsmConfig) -> (tempfile::TempDir, Lsm) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Lsm::open_with(dir.path(), config.memtable_capacity(1 << 30)).expect("open");
+    let mut i = 0;
+    while i < n {
+        let mut batch = lsm_db::Batch::new();
+        for k in i..(i + 10_000).min(n) {
+            batch.put(key(k), b"value-payload-of-modest-size");
+        }
+        db.write(batch).expect("write");
+        i += 10_000;
+    }
+    db.flush().expect("flush");
+    (dir, db)
+}
+
+/// Point reads that each read their block from the file: no block cache.
+fn bench_get_uncached(c: &mut Criterion) {
+    let n = 100_000;
+    let (_dir, db) = one_run(n, LsmConfig::new().block_cache_capacity(0));
+    c.bench_function("get_uncached_100k", |b| {
+        let mut i = 0u32;
+        b.iter(|| {
+            i = (i + 7_919) % n;
+            black_box(db.get(black_box(key(i))).expect("get"));
+        });
+    });
+}
+
+/// Point reads over 1,000,000 keys in a stride, with the default block
+/// cache: the store is several times the cache, so most reads miss it.
+fn bench_get_rotating(c: &mut Criterion) {
+    let n = 1_000_000;
+    let (_dir, db) = one_run(n, LsmConfig::new());
+    c.bench_function("get_rotating_1m", |b| {
+        let mut i = 0u32;
+        b.iter(|| {
+            i = (i + 7_919) % n;
+            black_box(db.get(black_box(key(i))).expect("get"));
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_put,
     bench_get_hit,
     bench_get_miss,
+    bench_get_uncached,
+    bench_get_rotating,
     bench_scan,
     bench_negative_lookup_many_runs,
     bench_flush

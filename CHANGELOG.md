@@ -18,6 +18,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.6.0] - 2026-12-04
+
+Point lookups that miss the block cache search the block they read where it
+lies. The API and the on-disk format are unchanged.
+
+### Changed
+
+- A lookup whose block is not cached reads and checks the block as before, then searches it in place, copying out only the record found; it no longer decodes every entry of the block into owned keys and values. The block enters the cache, decoded, on its second miss within a window of recent misses (about one per 4 KiB of capacity, per cache shard). Blocks read again are cached as before; a walk over a store larger than the cache no longer decodes and evicts a block per lookup. On 1,000,000 keys read in a stride, a lookup takes about 3.5 µs against 10 to 16 µs before; with the cache off, about 3.3 µs against 8.2 µs (`benches/lsm_bench.rs`). Cache hits are unchanged.
+- The in-place search validates bounds and key order as far as it parses, as decoding validates them for the whole block: a block damaged past the record found answers that lookup, and fails a lookup that reaches the damage.
+
+### Added
+
+- Benchmarks `get_uncached_100k` and `get_rotating_1m`.
+
+---
+
 ## [1.5.0] - 2026-12-03
 
 A range scan that stops after a given number of pairs. The API is additive
@@ -577,7 +593,8 @@ Initial scaffold and repository bootstrap. No lsm-db logic yet &mdash; this rele
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/jamesgober/lsm-db/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/jamesgober/lsm-db/compare/v1.4.1...v1.5.0
 [1.4.1]: https://github.com/jamesgober/lsm-db/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/jamesgober/lsm-db/compare/v1.3.0...v1.4.0
