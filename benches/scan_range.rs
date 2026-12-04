@@ -1,6 +1,8 @@
 //! Range scans that cover a small part of the key space: the cost should
 //! follow the range, not the keys before it. 100,000 keys in 8 runs, and
-//! 50,000 in the memtable alone; each scan returns 100 keys.
+//! 50,000 in the memtable alone; each scan returns 100 keys. Then limited
+//! scans: a page of 10 from 1,000,000 keys should cost the page, not the
+//! range.
 
 use std::hint::black_box;
 
@@ -48,5 +50,41 @@ fn bench_scan_range(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench_scan_range);
+/// A page of 10 from a range of 1,000,000 keys in one run, against
+/// materializing the whole range: `scan_limit` should cost the page.
+fn bench_scan_limit(c: &mut Criterion) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Lsm::open_with(
+        dir.path(),
+        LsmConfig::new()
+            .memtable_capacity(1 << 30)
+            .compaction_trigger(usize::MAX),
+    )
+    .expect("open");
+    for i in 0..1_000_000u32 {
+        db.put(format!("k{i:07}"), b"value-payload-of-modest-size")
+            .expect("put");
+    }
+    db.flush().expect("flush");
+    let mut g = c.benchmark_group("scan_limit");
+    g.bench_function("10_of_1m", |b| {
+        b.iter(|| black_box(db.scan_limit(.., 10).expect("scan").count()));
+    });
+    g.bench_function("10_of_1m_from_middle", |b| {
+        let from = (
+            std::ops::Bound::Excluded(b"k0500000".to_vec()),
+            std::ops::Bound::Unbounded,
+        );
+        b.iter(|| black_box(db.scan_limit(from.clone(), 10).expect("scan").count()));
+    });
+    g.finish();
+    let mut g = c.benchmark_group("scan");
+    g.sample_size(10);
+    g.bench_function("1m", |b| {
+        b.iter(|| black_box(db.scan(..).expect("scan").count()));
+    });
+    g.finish();
+}
+
+criterion_group!(benches, bench_scan_range, bench_scan_limit);
 criterion_main!(benches);
