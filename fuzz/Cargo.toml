@@ -1,6 +1,8 @@
-# cargo-fuzz harness for the on-disk parse / recovery paths. Run with:
+# cargo-fuzz harness for the on-disk parse / recovery paths and a
+# differential test of the write buffer. Run with:
 #   cargo +nightly fuzz run recover
 #   cargo +nightly fuzz run sidecar
+#   cargo +nightly fuzz run write_buffer
 # This is a standalone crate (its own `[workspace]`) so the main package's
 # `cargo build`/`clippy`/`test` never pull it in. CI does not build it.
 [package]
@@ -29,6 +31,13 @@ bench = false
 [[bin]]
 name = "sidecar"
 path = "fuzz_targets/sidecar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write_buffer"
+path = "fuzz_targets/write_buffer.rs"
 test = false
 doc = false
 bench = false

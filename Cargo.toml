@@ -9,7 +9,7 @@
 #╚═══════════════════════════════╝
 [package]
 name    = "lsm-db"
-version = "1.7.0"
+version = "1.8.0"
 
 # Minimum Supported Rust Version (MSRV)
 rust-version = "1.85"
@@ -163,6 +163,10 @@ harness = false
 
 [[bench]]
 name    = "scan_range"
+harness = false
+
+[[bench]]
+name    = "write_buffer"
 harness = false
 
 

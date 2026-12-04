@@ -39,6 +39,7 @@ mod disabled {
 
     use super::WAL_FILE;
     use crate::error::{Error, Result};
+    use crate::format::Entry;
     use crate::memtable::MemTable;
     use crate::record::Record;
 
@@ -69,7 +70,7 @@ mod disabled {
         }
 
         #[inline]
-        pub(crate) fn log_one(&mut self, _key: &[u8], _record: &Record) -> Result<()> {
+        pub(crate) fn log_one(&mut self, _key: &[u8], _entry: Entry<'_>) -> Result<()> {
             Ok(())
         }
 
@@ -99,7 +100,7 @@ mod enabled {
 
     use super::WAL_FILE;
     use crate::error::{Error, Result};
-    use crate::format::{MAX_KEY_LEN, MAX_VALUE_LEN};
+    use crate::format::{Entry, MAX_KEY_LEN, MAX_VALUE_LEN};
     use crate::memtable::MemTable;
     use crate::record::Record;
 
@@ -159,8 +160,8 @@ mod enabled {
         }
 
         /// Durably log a single operation before it is acknowledged.
-        pub(crate) fn log_one(&mut self, key: &[u8], record: &Record) -> Result<()> {
-            let bytes = encode(iter::once((key, record)));
+        pub(crate) fn log_one(&mut self, key: &[u8], entry: Entry<'_>) -> Result<()> {
+            let bytes = encode(iter::once((key, entry)));
             self.append(&bytes)
         }
 
@@ -171,8 +172,10 @@ mod enabled {
         /// [`Error::InvalidInput`] when the batch's record would pass the
         /// log's record limit; nothing is logged.
         pub(crate) fn log_batch(&mut self, ops: &[(Vec<u8>, Record)]) -> Result<()> {
-            check_record_len(encoded_len(ops.iter().map(|(k, r)| (k.as_slice(), r))))?;
-            let bytes = encode(ops.iter().map(|(k, r)| (k.as_slice(), r)));
+            check_record_len(encoded_len(
+                ops.iter().map(|(k, r)| (k.as_slice(), r.as_entry())),
+            ))?;
+            let bytes = encode(ops.iter().map(|(k, r)| (k.as_slice(), r.as_entry())));
             self.append(&bytes)
         }
 
@@ -215,7 +218,7 @@ mod enabled {
             for entry in wal.iter().map_err(|e| wal_err("read write-ahead log", e))? {
                 let entry = entry.map_err(|e| wal_err("read log record", e))?;
                 for (key, record) in decode(entry.data())? {
-                    mem.apply(key, record);
+                    mem.apply(&key, record.as_entry());
                 }
             }
             Ok(())
@@ -233,11 +236,11 @@ mod enabled {
     }
 
     /// The length of the record [`encode`] writes for `ops`, saturating.
-    fn encoded_len<'a>(ops: impl Iterator<Item = (&'a [u8], &'a Record)>) -> usize {
-        ops.fold(4usize, |len, (key, record)| {
+    fn encoded_len<'a>(ops: impl Iterator<Item = (&'a [u8], Entry<'a>)>) -> usize {
+        ops.fold(4usize, |len, (key, entry)| {
             len.saturating_add(4 + 1 + 4)
                 .saturating_add(key.len())
-                .saturating_add(record.value_len())
+                .saturating_add(entry.value().map_or(0, <[u8]>::len))
         })
     }
 
@@ -253,19 +256,19 @@ mod enabled {
     }
 
     /// Encode a sequence of operations into one log record.
-    fn encode<'a>(ops: impl ExactSizeIterator<Item = (&'a [u8], &'a Record)>) -> Vec<u8> {
+    fn encode<'a>(ops: impl ExactSizeIterator<Item = (&'a [u8], Entry<'a>)>) -> Vec<u8> {
         let mut buf = Vec::with_capacity(8 + ops.len() * 16);
         buf.extend_from_slice(&(ops.len() as u32).to_le_bytes());
-        for (key, record) in ops {
+        for (key, entry) in ops {
             buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
             buf.extend_from_slice(key);
-            match record {
-                Record::Value(value) => {
+            match entry {
+                Entry::Value(value) => {
                     buf.push(TAG_VALUE);
                     buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
                     buf.extend_from_slice(value);
                 }
-                Record::Tombstone => {
+                Entry::Tombstone => {
                     buf.push(TAG_TOMBSTONE);
                     buf.extend_from_slice(&0u32.to_le_bytes());
                 }
@@ -366,20 +369,20 @@ mod enabled {
                 (b"b".to_vec(), Record::Tombstone),
                 (b"c".to_vec(), Record::Value(Vec::new())),
             ];
-            let bytes = encode(ops.iter().map(|(k, r)| (k.as_slice(), r)));
+            let bytes = encode(ops.iter().map(|(k, r)| (k.as_slice(), r.as_entry())));
             assert_eq!(decode(&bytes).unwrap(), ops);
         }
 
         #[test]
         fn test_decode_rejects_trailing_bytes() {
-            let mut bytes = encode(iter::once((b"k".as_slice(), &Record::Value(b"v".to_vec()))));
+            let mut bytes = encode(iter::once((b"k".as_slice(), Entry::Value(b"v"))));
             bytes.push(0xFF);
             assert!(decode(&bytes).is_err());
         }
 
         #[test]
         fn test_decode_rejects_truncation() {
-            let bytes = encode(iter::once((b"k".as_slice(), &Record::Value(b"v".to_vec()))));
+            let bytes = encode(iter::once((b"k".as_slice(), Entry::Value(b"v"))));
             assert!(decode(&bytes[..bytes.len() - 1]).is_err());
         }
 
@@ -388,9 +391,9 @@ mod enabled {
             let dir = tempfile::tempdir().unwrap();
             {
                 let mut d = Durability::open(dir.path()).unwrap();
-                d.log_one(b"a", &Record::Value(b"1".to_vec())).unwrap();
-                d.log_one(b"a", &Record::Value(b"2".to_vec())).unwrap();
-                d.log_one(b"b", &Record::Tombstone).unwrap();
+                d.log_one(b"a", Entry::Value(b"1")).unwrap();
+                d.log_one(b"a", Entry::Value(b"2")).unwrap();
+                d.log_one(b"b", Entry::Tombstone).unwrap();
                 d.log_batch(&[
                     (b"c".to_vec(), Record::Value(b"3".to_vec())),
                     (b"d".to_vec(), Record::Value(b"4".to_vec())),
@@ -400,17 +403,26 @@ mod enabled {
             let mut d = Durability::open(dir.path()).unwrap();
             let mut mem = MemTable::new();
             d.replay(&mut mem).unwrap();
-            assert_eq!(mem.get(b"a"), Some(&Record::Value(b"2".to_vec()))); // latest wins
-            assert_eq!(mem.get(b"b"), Some(&Record::Tombstone));
-            assert_eq!(mem.get(b"c"), Some(&Record::Value(b"3".to_vec())));
-            assert_eq!(mem.get(b"d"), Some(&Record::Value(b"4".to_vec())));
+            assert_eq!(
+                mem.get(b"a").map(Record::from),
+                Some(Record::Value(b"2".to_vec()))
+            ); // latest wins
+            assert_eq!(mem.get(b"b").map(Record::from), Some(Record::Tombstone));
+            assert_eq!(
+                mem.get(b"c").map(Record::from),
+                Some(Record::Value(b"3".to_vec()))
+            );
+            assert_eq!(
+                mem.get(b"d").map(Record::from),
+                Some(Record::Value(b"4".to_vec()))
+            );
         }
 
         #[test]
         fn test_rotate_empties_log() {
             let dir = tempfile::tempdir().unwrap();
             let mut d = Durability::open(dir.path()).unwrap();
-            d.log_one(b"a", &Record::Value(b"1".to_vec())).unwrap();
+            d.log_one(b"a", Entry::Value(b"1")).unwrap();
             d.rotate().unwrap();
 
             let mut mem = MemTable::new();
@@ -433,7 +445,7 @@ mod enabled {
             {
                 let mut d = Durability::open(dir.path()).unwrap();
                 for k in [b"k0", b"k1", b"k2"] {
-                    d.log_one(k, &Record::Value(vec![b'v'; 64])).unwrap();
+                    d.log_one(k, Entry::Value(&[b'v'; 64])).unwrap();
                 }
             }
             let path = dir.path().join(WAL_FILE);
@@ -465,21 +477,24 @@ mod enabled {
         fn test_a_failed_rotation_does_not_wedge_the_log() {
             let dir = tempfile::tempdir().unwrap();
             let mut d = Durability::open(dir.path()).unwrap();
-            d.log_one(b"a", &Record::Value(b"1".to_vec())).unwrap();
+            d.log_one(b"a", Entry::Value(b"1")).unwrap();
 
             crate::fault::arm("remove write-ahead log");
             d.rotate().unwrap();
-            d.log_one(b"b", &Record::Value(b"2".to_vec())).unwrap();
+            d.log_one(b"b", Entry::Value(b"2")).unwrap();
             let mut mem = MemTable::new();
             d.replay(&mut mem).unwrap();
             assert_eq!(mem.len(), 2, "the kept log holds both writes");
 
             crate::fault::arm("reopen write-ahead log");
             assert!(matches!(d.rotate(), Err(Error::Io { .. })));
-            d.log_one(b"c", &Record::Value(b"3".to_vec())).unwrap();
+            d.log_one(b"c", Entry::Value(b"3")).unwrap();
             let mut mem = MemTable::new();
             d.replay(&mut mem).unwrap();
-            assert_eq!(mem.get(b"c"), Some(&Record::Value(b"3".to_vec())));
+            assert_eq!(
+                mem.get(b"c").map(Record::from),
+                Some(Record::Value(b"3".to_vec()))
+            );
         }
 
         /// The record limit covers one write of the longest key and value,
@@ -496,10 +511,10 @@ mod enabled {
                 (b"a".to_vec(), Record::Value(b"12345".to_vec())),
                 (b"bc".to_vec(), Record::Tombstone),
             ];
-            let len = encoded_len(ops.iter().map(|(k, r)| (k.as_slice(), r)));
+            let len = encoded_len(ops.iter().map(|(k, r)| (k.as_slice(), r.as_entry())));
             assert_eq!(
                 len,
-                encode(ops.iter().map(|(k, r)| (k.as_slice(), r))).len()
+                encode(ops.iter().map(|(k, r)| (k.as_slice(), r.as_entry()))).len()
             );
         }
 
@@ -512,12 +527,15 @@ mod enabled {
             let value = vec![7u8; 65 << 20];
             {
                 let mut d = Durability::open(dir.path()).unwrap();
-                d.log_one(b"big", &Record::Value(value.clone())).unwrap();
+                d.log_one(b"big", Entry::Value(&value)).unwrap();
             }
             let mut d = Durability::open(dir.path()).unwrap();
             let mut mem = MemTable::new();
             d.replay(&mut mem).unwrap();
-            assert_eq!(mem.get(b"big"), Some(&Record::Value(value)));
+            assert_eq!(
+                mem.get(b"big").map(Record::from),
+                Some(Record::Value(value))
+            );
         }
     }
 }

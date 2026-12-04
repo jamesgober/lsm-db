@@ -122,7 +122,7 @@ mod tests {
     fn make_run(path: &Path, entries: &[(&[u8], Record)]) -> SsTable {
         let mut w = SsTableWriter::create(path).unwrap();
         for (k, r) in entries {
-            w.push(k, r).unwrap();
+            w.push(k, r.as_entry()).unwrap();
         }
         w.finish().unwrap();
         SsTable::open(path).unwrap()

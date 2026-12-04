@@ -16,6 +16,7 @@ pub struct MemoryUsage {
     pub(crate) memtable_entries: usize,
     pub(crate) memtable_bytes: usize,
     pub(crate) memtable_capacity: usize,
+    pub(crate) memtable_reserved_bytes: usize,
     pub(crate) block_cache_blocks: usize,
     pub(crate) block_cache_bytes: usize,
     pub(crate) block_cache_capacity: usize,
@@ -34,9 +35,11 @@ impl MemoryUsage {
         self.memtable_entries
     }
 
-    /// The heap the write buffer holds: its key and value bytes and about
-    /// 100 bytes per record for the map and the two allocations. It falls to
-    /// zero at each flush.
+    /// The heap the write buffer's records hold: the chunks their keys and
+    /// values are copied into (4 KiB at first, growing to 256 KiB; a key or
+    /// value of 32 KiB or more has an allocation of its own instead), and 40
+    /// to 50 bytes per record for the sorted order. It falls to zero at each
+    /// flush.
     #[must_use]
     pub const fn memtable_bytes(&self) -> usize {
         self.memtable_bytes
@@ -44,11 +47,20 @@ impl MemoryUsage {
 
     /// The write buffer's flush threshold, in key and value bytes (see
     /// [`LsmConfig::memtable_capacity`](crate::LsmConfig::memtable_capacity)).
-    /// [`memtable_bytes`](Self::memtable_bytes) can pass it by the per-record
-    /// allowance.
+    /// [`memtable_bytes`](Self::memtable_bytes) can pass it by the chunks'
+    /// unused ends and the per-record overhead, and by dead bytes that
+    /// overwrites leave until the buffer compacts them.
     #[must_use]
     pub const fn memtable_capacity(&self) -> usize {
         self.memtable_capacity
+    }
+
+    /// The heap the write buffer has allocated but not yet filled: the unused
+    /// room in its record vectors, and chunks left spare when it compacted
+    /// overwritten values. Zero after a flush. Since 1.8.
+    #[must_use]
+    pub const fn memtable_reserved_bytes(&self) -> usize {
+        self.memtable_reserved_bytes
     }
 
     /// Decoded blocks in the block cache.
@@ -116,6 +128,7 @@ impl MemoryUsage {
     #[must_use]
     pub const fn total_bytes(&self) -> usize {
         self.memtable_bytes
+            + self.memtable_reserved_bytes
             + self.block_cache_bytes
             + self.run_index_bytes
             + self.run_filter_bytes

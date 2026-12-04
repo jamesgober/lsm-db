@@ -540,10 +540,9 @@ impl SsTableWriter {
     /// [`Error::Corruption`] when `key` is not above the previous key: the
     /// source feeding the writer (a merge of runs) is out of order, and the
     /// run would fail its own checks when read.
-    pub(crate) fn push(&mut self, key: &[u8], record: &Record) -> Result<()> {
+    pub(crate) fn push(&mut self, key: &[u8], entry: format::Entry<'_>) -> Result<()> {
         // The engine's write methods already enforce these limits; checking
         // again here guarantees a run is never written that a reader rejects.
-        let entry = record.as_entry();
         format::check_lengths(key, entry)?;
         if self.entry_count > 0 && key <= self.block_last_key.as_slice() {
             return Err(Error::corruption(
@@ -711,7 +710,7 @@ mod tests {
     fn write_run(path: &Path, entries: &[(&[u8], Record)]) {
         let mut w = SsTableWriter::create(path).unwrap();
         for (k, r) in entries {
-            w.push(k, r).unwrap();
+            w.push(k, r.as_entry()).unwrap();
         }
         w.finish().unwrap();
     }

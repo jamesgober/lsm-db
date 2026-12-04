@@ -17,7 +17,7 @@
 > Complete reference for every public item in `lsm-db`, with parameter notes and
 > runnable examples.
 >
-> **Status: `1.7.0`, stable. API frozen until 2.0.** The surface below is frozen
+> **Status: `1.8.0`, stable. API frozen until 2.0.** The surface below is frozen
 > — no breaking change — over a multi-run engine with background compaction, a
 > block cache, optional crash-safe writes (`durability`), and optional
 > bloom-filtered point reads (`bloom`). The on-disk format is frozen for the 1.x
@@ -874,8 +874,9 @@ holds, not what the allocator has taken from the system, which can be more.
 | Method | What it reports |
 |---|---|
 | `memtable_entries()` | Records in the write buffer. |
-| `memtable_bytes()` | The write buffer's heap: its key and value bytes and about 100 bytes per record. Falls to zero at each flush. |
-| `memtable_capacity()` | The flush threshold, in key and value bytes. `memtable_bytes` can pass it by the per-record allowance. |
+| `memtable_bytes()` | The write buffer's heap: the chunks its keys and values are copied into (4 KiB at first, growing to 256 KiB; a key or value of 32 KiB or more has an allocation of its own), and 40 to 50 bytes per record for the sorted order. Falls to zero at each flush. |
+| `memtable_capacity()` | The flush threshold, in key and value bytes. `memtable_bytes` can pass it by the chunks' unused ends, the per-record overhead, and the dead bytes overwrites leave until the buffer compacts them. |
+| `memtable_reserved_bytes()` | Since 1.8. The heap the write buffer has allocated but not yet filled: unused room in its record vectors, and chunks left spare when it compacted overwritten values. Zero after a flush. |
 | `block_cache_blocks()` | Decoded blocks in the block cache. |
 | `block_cache_bytes()` | The bytes the cache charges its blocks; never above its capacity. |
 | `block_cache_capacity()` | The block cache's capacity. |
