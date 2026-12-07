@@ -44,7 +44,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::bloom::{self, RunFilter};
-use crate::cache::{BlockCache, BlockKey, DecodedBlock};
+use crate::cache::{BlockCache, BlockKey, DecodedBlock, IndexPart};
 use crate::crc::crc32c;
 use crate::error::{Error, Result};
 use crate::format::{
@@ -89,11 +89,102 @@ pub(crate) mod block_reads {
 
 /// One index record: the last key of a data block and where the block lives.
 #[derive(Debug, Clone)]
-struct BlockHandle {
-    last_key: Vec<u8>,
+pub(crate) struct BlockHandle {
+    pub(crate) last_key: Vec<u8>,
     offset: u64,
     len: u32,
     crc: u32,
+}
+
+/// Block handles per index partition when a run's index is read through
+/// the block cache (`LsmConfig::cache_index`). 64 handles of a few dozen
+/// key bytes are a few KiB, and name 256 KiB of data blocks. Tests use 4,
+/// so small runs cross partitions.
+pub(crate) const INDEX_PARTITION: usize = if cfg!(test) { 4 } else { 64 };
+
+/// A run's block index, as held in memory.
+#[derive(Debug)]
+enum Index {
+    /// Every handle, for the run's life.
+    Whole(Vec<BlockHandle>),
+    /// One entry per partition of [`INDEX_PARTITION`] handles; the
+    /// partitions are read through the block cache.
+    Paged(Paged),
+}
+
+/// The top level of a paged index.
+#[derive(Debug)]
+struct Paged {
+    parts: Vec<PartHandle>,
+    /// Data blocks in the run.
+    blocks: usize,
+    /// Where the data blocks end: what a partition's handles are checked
+    /// against, as at open.
+    data_end: u64,
+}
+
+/// Where one index partition's records lie in the run file.
+#[derive(Debug)]
+struct PartHandle {
+    /// The last key of the partition's last block.
+    last_key: Vec<u8>,
+    offset: u64,
+    len: u32,
+    /// The records' CRC32C, computed at open from the index block whose
+    /// checksum the footer holds: a byte changed in the file since is caught
+    /// when the partition is read.
+    crc: u32,
+}
+
+impl Paged {
+    /// Read and check partition `p` from `file`.
+    fn read(&self, file: &File, p: usize) -> Result<IndexPart> {
+        let handle = &self.parts[p];
+        let mut buf = vec![0u8; handle.len as usize];
+        pread_exact(file, &mut buf, handle.offset)
+            .map_err(|e| Error::io("read index partition", e))?;
+        if crc32c(&buf) != handle.crc {
+            return Err(Error::corruption("index partition checksum mismatch"));
+        }
+        let mut part = parse_index(&buf, self.data_end)?;
+        let expected = (self.blocks - p * INDEX_PARTITION).min(INDEX_PARTITION);
+        if part.len() != expected
+            || part.last().map(|h| h.last_key.as_slice()) != Some(handle.last_key.as_slice())
+        {
+            return Err(Error::corruption(
+                "index partition does not match the run's index",
+            ));
+        }
+        part.shrink_to_fit();
+        Ok(part)
+    }
+
+    /// The heap the top level holds.
+    fn heap(&self) -> usize {
+        self.parts
+            .iter()
+            .fold(std::mem::size_of_val(self.parts.as_slice()), |sum, part| {
+                sum + part.last_key.capacity() + 16
+            })
+    }
+}
+
+/// The handles around a block: the whole index, or the partition that
+/// holds it, which starts at block `base`.
+#[derive(Debug, Clone)]
+enum Handles<'a> {
+    Whole(&'a [BlockHandle]),
+    Part { part: Arc<IndexPart>, base: usize },
+}
+
+impl Handles<'_> {
+    /// The handle of block `i`, if these handles hold it.
+    fn get(&self, i: usize) -> Option<&BlockHandle> {
+        match self {
+            Handles::Whole(handles) => handles.get(i),
+            Handles::Part { part, base } => i.checked_sub(*base).and_then(|j| part.get(j)),
+        }
+    }
 }
 
 /// An open, immutable on-disk sorted run.
@@ -106,7 +197,7 @@ struct BlockHandle {
 pub(crate) struct SsTable {
     file: File,
     path: PathBuf,
-    index: Vec<BlockHandle>,
+    index: Index,
     /// Number of entries (values + tombstones), read from the footer and
     /// checked against the blocks' size at open. Used to size the bloom
     /// filter built during compaction.
@@ -120,7 +211,8 @@ pub(crate) struct SsTable {
     /// Unique id for this run, used as the high half of its block-cache keys.
     run_id: u64,
     obsolete: AtomicBool,
-    /// The heap `index` holds, estimated once at open: see [`index_heap`].
+    /// The heap `index` holds, estimated once at open: see [`index_heap`]
+    /// (for a paged index, its top level).
     index_heap: usize,
 }
 
@@ -140,7 +232,15 @@ impl SsTable {
     /// Returns [`Error::Corruption`] if either magic is wrong, the footer or
     /// index is inconsistent, the index or footer checksum does not match, or
     /// the footer's entry count does not fit the blocks.
+    #[cfg(test)]
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, false)
+    }
+
+    /// Open the run at `path`, as [`open`](Self::open). With `paged`, only
+    /// a top level of the index is kept, one entry per [`INDEX_PARTITION`]
+    /// handles, and the partitions are read through the block cache.
+    pub(crate) fn open_with(path: &Path, paged: bool) -> Result<Self> {
         let file = File::open(path).map_err(|e| Error::io("open sorted run", e))?;
         let file_len = file
             .metadata()
@@ -177,19 +277,33 @@ impl SsTable {
             return Err(Error::corruption("index checksum mismatch"));
         }
 
-        let index = parse_index(index_bytes, footer.index_offset)?;
-        footer.verify(
-            &footer_bytes,
-            index.iter().map(|h| (h.offset, h.len)),
-            before_index,
-        )?;
+        let (index, index_heap) = if paged {
+            let paged = page_index(index_bytes, footer.index_offset)?;
+            footer.verify(
+                &footer_bytes,
+                IndexEntries::new(index_bytes, footer.index_offset)
+                    .map_while(Result::ok)
+                    .map(|e| (e.offset, e.len)),
+                before_index,
+            )?;
+            let heap = paged.heap();
+            (Index::Paged(paged), heap)
+        } else {
+            let mut index = parse_index(index_bytes, footer.index_offset)?;
+            footer.verify(
+                &footer_bytes,
+                index.iter().map(|h| (h.offset, h.len)),
+                before_index,
+            )?;
+            index.shrink_to_fit();
+            let heap = index_heap(&index);
+            (Index::Whole(index), heap)
+        };
         let entry_count = footer.entry_count;
-        let mut index = index;
-        index.shrink_to_fit();
         Ok(SsTable {
             file,
             path: path.to_path_buf(),
-            index_heap: index_heap(&index),
+            index_heap,
             index,
             entry_count,
             filter: None,
@@ -232,9 +346,19 @@ impl SsTable {
     /// run's index names: a filter built over other keys, or hashed another
     /// way, almost surely does not. One pass over the index, no I/O.
     pub(crate) fn filter_covers_index(&self, filter: &RunFilter) -> bool {
-        self.index
-            .iter()
-            .all(|block| filter.might_contain(&block.last_key))
+        match &self.index {
+            Index::Whole(index) => index
+                .iter()
+                .all(|block| filter.might_contain(&block.last_key)),
+            // Each partition read once from the file; a partition that cannot
+            // be read rejects the filter, which is then rebuilt from the run.
+            Index::Paged(paged) => (0..paged.parts.len()).all(|p| {
+                paged.read(&self.file, p).is_ok_and(|part| {
+                    part.iter()
+                        .all(|block| filter.might_contain(&block.last_key))
+                })
+            }),
+        }
     }
 
     /// A filter rebuilt from this run's keys, read once: for a run whose
@@ -260,7 +384,8 @@ impl SsTable {
         self.filter.as_ref().is_none_or(|f| f.might_contain(key))
     }
 
-    /// The heap the run's index holds, estimated (see [`index_heap`]).
+    /// The heap the run's index holds, estimated (see [`index_heap`]); for a
+    /// paged index its top level, the partitions being in the block cache.
     #[inline]
     pub(crate) fn index_bytes(&self) -> usize {
         self.index_heap
@@ -294,21 +419,18 @@ impl SsTable {
     /// window (see [`BlockCache::admit`](crate::cache::BlockCache::admit)), so
     /// a walk over many blocks read once does not pay for decoding them all.
     pub(crate) fn lookup(&self, key: &[u8]) -> Result<Option<Record>> {
-        let block_idx = self.index.partition_point(|h| h.last_key.as_slice() < key);
-        if block_idx >= self.index.len() {
+        let Some((block_idx, handles)) = self.find_block(key)? else {
             return Ok(None);
-        }
+        };
+        let handle = handle_of(&handles, block_idx)?;
         let Some(cache) = &self.cache else {
-            return search_in_place(&self.read_checked(block_idx)?, key);
+            return search_in_place(&self.read_checked(handle)?, key);
         };
-        let cache_key = BlockKey {
-            run_id: self.run_id,
-            block_idx: block_idx as u32,
-        };
+        let cache_key = BlockKey::data(self.run_id, block_idx as u32);
         if let Some(block) = cache.get(cache_key) {
             return Ok(search_decoded(&block, key));
         }
-        let bytes = self.read_checked(block_idx)?;
+        let bytes = self.read_checked(handle)?;
         if !cache.admit(cache_key) {
             return search_in_place(&bytes, key);
         }
@@ -319,23 +441,100 @@ impl SsTable {
         Ok(found)
     }
 
-    /// Read and decode the data block at index `i`, verifying its checksum. This
-    /// is the uncached read; the sequential cursor uses it directly so a scan or
-    /// compaction does not pollute the cache.
-    fn read_block(&self, i: usize) -> Result<DecodedBlock> {
-        self.decode_block_at(i)
+    /// The data blocks in the run.
+    pub(crate) fn block_count(&self) -> usize {
+        match &self.index {
+            Index::Whole(index) => index.len(),
+            Index::Paged(paged) => paged.blocks,
+        }
     }
 
-    /// The raw positioned read + checksum + decode for block `i`.
-    fn decode_block_at(&self, i: usize) -> Result<DecodedBlock> {
-        decode_block(&self.read_checked(i)?)
+    /// The block that holds `key` if any block does, and the handles around
+    /// it. A paged index reads the partition through the cache, and caches
+    /// it when it was not.
+    fn find_block(&self, key: &[u8]) -> Result<Option<(usize, Handles<'_>)>> {
+        match &self.index {
+            Index::Whole(index) => {
+                let i = index.partition_point(|h| h.last_key.as_slice() < key);
+                Ok((i < index.len()).then_some((i, Handles::Whole(index))))
+            }
+            Index::Paged(paged) => {
+                let p = paged.parts.partition_point(|h| h.last_key.as_slice() < key);
+                if p >= paged.parts.len() {
+                    return Ok(None);
+                }
+                let part = self.partition(paged, p, true)?;
+                // The partition's last key is at or past `key` (checked when
+                // it was read), so a block in it holds the key if any does.
+                let j = part.partition_point(|h| h.last_key.as_slice() < key);
+                let base = p * INDEX_PARTITION;
+                Ok(Some((base + j, Handles::Part { part, base })))
+            }
+        }
     }
 
-    /// The raw positioned read of block `i`, its checksum verified.
-    fn read_checked(&self, i: usize) -> Result<Vec<u8>> {
+    /// The handles around block `i`: the whole index, or its partition read
+    /// through the cache (and cached, with `populate`).
+    fn handles_at(&self, i: usize, populate: bool) -> Result<Handles<'_>> {
+        match &self.index {
+            Index::Whole(index) => Ok(Handles::Whole(index)),
+            Index::Paged(paged) => {
+                let p = i / INDEX_PARTITION;
+                let part = self.partition(paged, p, populate)?;
+                Ok(Handles::Part {
+                    part,
+                    base: p * INDEX_PARTITION,
+                })
+            }
+        }
+    }
+
+    /// The last key of the block before block `i`, if there is one.
+    fn last_key_before<'h>(&'h self, handles: &'h Handles<'_>, i: usize) -> Option<&'h [u8]> {
+        let prev = i.checked_sub(1)?;
+        if let Some(handle) = handles.get(prev) {
+            return Some(&handle.last_key);
+        }
+        match &self.index {
+            Index::Whole(index) => index.get(prev).map(|h| h.last_key.as_slice()),
+            // The block before a partition's first is the previous
+            // partition's last.
+            Index::Paged(paged) => paged
+                .parts
+                .get(prev / INDEX_PARTITION)
+                .map(|p| p.last_key.as_slice()),
+        }
+    }
+
+    /// Index partition `p`: from the cache, or read from the file and
+    /// checked, then cached with `populate`. A partition is cached on its
+    /// first read: it serves the lookups of every block it names.
+    fn partition(&self, paged: &Paged, p: usize, populate: bool) -> Result<Arc<IndexPart>> {
+        let key = BlockKey::index(self.run_id, p as u32);
+        if let Some(part) = self.cache.as_ref().and_then(|cache| cache.get_index(key)) {
+            return Ok(part);
+        }
+        let part = Arc::new(paged.read(&self.file, p)?);
+        if populate {
+            if let Some(cache) = &self.cache {
+                cache.insert_index(key, Arc::clone(&part));
+            }
+        }
+        Ok(part)
+    }
+
+    /// Read and decode the data block `handle` names, verifying its
+    /// checksum. This is the uncached read; the sequential cursor uses it
+    /// directly so a scan or compaction does not pollute the cache.
+    fn read_block(&self, handle: &BlockHandle) -> Result<DecodedBlock> {
+        decode_block(&self.read_checked(handle)?)
+    }
+
+    /// The raw positioned read of the block `handle` names, its checksum
+    /// verified.
+    fn read_checked(&self, handle: &BlockHandle) -> Result<Vec<u8>> {
         #[cfg(all(test, feature = "bloom"))]
         block_reads::record();
-        let handle = &self.index[i];
         let mut buf = vec![0u8; handle.len as usize];
         pread_exact(&self.file, &mut buf, handle.offset)
             .map_err(|e| Error::io("read data block", e))?;
@@ -361,24 +560,37 @@ impl SsTable {
     /// entries below `start` come out first.
     pub(crate) fn cursor_from(&self, start: Bound<&[u8]>) -> RunCursor<'_> {
         let mut cursor = RunCursor::new(self);
-        let (first, key) = match start {
-            Bound::Included(key) | Bound::Excluded(key) => (
-                self.index.partition_point(|h| h.last_key.as_slice() < key),
-                Some(key),
-            ),
-            Bound::Unbounded => (0, None),
+        let key = match start {
+            Bound::Included(key) | Bound::Excluded(key) => Some(key),
+            Bound::Unbounded => None,
+        };
+        let found = match key {
+            Some(key) => self.find_block(key),
+            None if self.block_count() == 0 => Ok(None),
+            None => self.handles_at(0, true).map(|handles| Some((0, handles))),
+        };
+        let (first, handles) = match found {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                cursor.next_block = self.block_count();
+                return cursor;
+            }
+            Err(e) => {
+                cursor.error = Some(e);
+                return cursor;
+            }
         };
         cursor.next_block = first;
+        cursor.handles = Some(handles);
         let Some(cache) = &self.cache else {
             return cursor;
         };
-        if first >= self.index.len() {
-            return cursor;
-        }
-        let block = self.first_block(cache, first).and_then(|block| {
-            cursor.check_block(block.as_ref())?;
-            Ok(block)
-        });
+        let block = self
+            .first_block(cache, first, cursor.handles.as_ref())
+            .and_then(|block| {
+                cursor.check_block(block.as_ref())?;
+                Ok(block)
+            });
         match block {
             Ok(block) => {
                 let at = key.map_or(0, |key| {
@@ -400,15 +612,20 @@ impl SsTable {
 
     /// Block `i` for the start of a scan: from the cache, or read and then
     /// cached when it misses a second time (as [`lookup`](Self::lookup)).
-    fn first_block(&self, cache: &BlockCache, i: usize) -> Result<FirstBlock> {
-        let cache_key = BlockKey {
-            run_id: self.run_id,
-            block_idx: i as u32,
-        };
+    fn first_block(
+        &self,
+        cache: &BlockCache,
+        i: usize,
+        handles: Option<&Handles<'_>>,
+    ) -> Result<FirstBlock> {
+        let cache_key = BlockKey::data(self.run_id, i as u32);
         if let Some(block) = cache.get(cache_key) {
             return Ok(FirstBlock::Shared(block));
         }
-        let bytes = self.read_checked(i)?;
+        let handle = handles
+            .and_then(|handles| handles.get(i))
+            .ok_or_else(|| Error::corruption("block outside the run's index"))?;
+        let bytes = self.read_checked(handle)?;
         let block = decode_block(&bytes)?;
         if !cache.admit(cache_key) {
             return Ok(FirstBlock::Read(block));
@@ -487,6 +704,9 @@ impl Entries {
 #[derive(Debug)]
 pub(crate) struct RunCursor<'a> {
     table: &'a SsTable,
+    /// The handles around `next_block` (a paged index's partition), read
+    /// when the cursor reaches a block they do not hold.
+    handles: Option<Handles<'a>>,
     next_block: usize,
     block: Entries,
     peeked: Option<(Vec<u8>, Record)>,
@@ -497,6 +717,7 @@ impl<'a> RunCursor<'a> {
     fn new(table: &'a SsTable) -> Self {
         RunCursor {
             table,
+            handles: None,
             next_block: 0,
             block: Entries::Owned(Vec::new().into_iter()),
             peeked: None,
@@ -514,13 +735,30 @@ impl<'a> RunCursor<'a> {
                 self.peeked = Some(entry);
                 return;
             }
-            if self.next_block >= self.table.index.len() {
+            if self.next_block >= self.table.block_count() {
                 return; // exhausted
             }
-            match self.table.read_block(self.next_block).and_then(|entries| {
-                self.check_block(&entries)?;
-                Ok(entries)
-            }) {
+            if self
+                .handles
+                .as_ref()
+                .is_none_or(|handles| handles.get(self.next_block).is_none())
+            {
+                // The rest of a scan does not cache what it reads.
+                match self.table.handles_at(self.next_block, false) {
+                    Ok(handles) => self.handles = Some(handles),
+                    Err(e) => {
+                        self.error = Some(e);
+                        return;
+                    }
+                }
+            }
+            let read = handle_of(self.handles.as_ref(), self.next_block)
+                .and_then(|handle| self.table.read_block(handle))
+                .and_then(|entries| {
+                    self.check_block(&entries)?;
+                    Ok(entries)
+                });
+            match read {
                 Ok(entries) => {
                     self.next_block += 1;
                     self.block = Entries::Owned(entries.into_iter());
@@ -541,17 +779,20 @@ impl<'a> RunCursor<'a> {
     /// make it emit keys out of order.
     fn check_block(&self, entries: &DecodedBlock) -> Result<()> {
         let i = self.next_block;
+        let handles = self
+            .handles
+            .as_ref()
+            .ok_or_else(|| Error::corruption("block outside the run's index"))?;
         let last = entries.last().map(|(k, _)| k.as_slice());
-        if last != Some(self.table.index[i].last_key.as_slice()) {
+        if last != Some(handle_of(Some(handles), i)?.last_key.as_slice()) {
             return Err(Error::corruption(
                 "block's last key does not match the index",
             ));
         }
-        if let (Some(prev), Some((first, _))) = (
-            i.checked_sub(1).map(|p| &self.table.index[p].last_key),
-            entries.first(),
-        ) {
-            if first <= prev {
+        if let (Some(prev), Some((first, _))) =
+            (self.table.last_key_before(handles, i), entries.first())
+        {
+            if first.as_slice() <= prev {
                 return Err(Error::corruption(
                     "keys not strictly increasing across blocks",
                 ));
@@ -736,6 +977,55 @@ fn parse_index(bytes: &[u8], data_end: u64) -> Result<Vec<BlockHandle>> {
         .collect()
 }
 
+/// The top level of a paged index over the index block `bytes`: one entry
+/// per [`INDEX_PARTITION`] records, with the records' place in the file and
+/// their CRC32C. Validates every record as [`parse_index`] does, without
+/// keeping them.
+fn page_index(bytes: &[u8], data_end: u64) -> Result<Paged> {
+    let mut entries = IndexEntries::new(bytes, data_end);
+    let mut parts = Vec::new();
+    let (mut start, mut in_part, mut blocks) = (0usize, 0usize, 0usize);
+    let mut last: &[u8] = &[];
+    let close =
+        |start: usize, end: usize, last: &[u8], parts: &mut Vec<PartHandle>| -> Result<()> {
+            parts.push(PartHandle {
+                last_key: last.to_vec(),
+                offset: data_end + start as u64,
+                len: u32::try_from(end - start)
+                    .map_err(|_| Error::corruption("index partition too large"))?,
+                crc: crc32c(&bytes[start..end]),
+            });
+            Ok(())
+        };
+    while let Some(entry) = entries.next() {
+        last = entry?.last_key;
+        blocks += 1;
+        in_part += 1;
+        if in_part == INDEX_PARTITION {
+            let end = entries.position();
+            close(start, end, last, &mut parts)?;
+            (start, in_part) = (end, 0);
+        }
+    }
+    if in_part > 0 {
+        close(start, bytes.len(), last, &mut parts)?;
+    }
+    parts.shrink_to_fit();
+    Ok(Paged {
+        parts,
+        blocks,
+        data_end,
+    })
+}
+
+/// The handle of block `i` in `handles`.
+fn handle_of<'h>(handles: impl Into<Option<&'h Handles<'h>>>, i: usize) -> Result<&'h BlockHandle> {
+    handles
+        .into()
+        .and_then(|handles| handles.get(i))
+        .ok_or_else(|| Error::corruption("block outside the run's index"))
+}
+
 /// The record of `key` in a decoded block.
 fn search_decoded(block: &DecodedBlock, key: &[u8]) -> Option<Record> {
     block
@@ -857,8 +1147,9 @@ mod tests {
             .collect();
         write_run(&path, &refs);
         let t = SsTable::open(&path).unwrap();
-        for i in 0..t.index.len() {
-            let bytes = t.read_checked(i).unwrap();
+        for i in 0..t.block_count() {
+            let handles = t.handles_at(i, false).unwrap();
+            let bytes = t.read_checked(handle_of(&handles, i).unwrap()).unwrap();
             let block = decode_block(&bytes).unwrap();
             let mut probes: Vec<Vec<u8>> = vec![Vec::new(), b"k".to_vec(), b"z".to_vec()];
             for (key, _) in &block {
@@ -947,7 +1238,7 @@ mod tests {
         write_run(&path, &refs);
 
         let t = SsTable::open(&path).unwrap();
-        assert!(t.index.len() > 1, "expected multiple blocks");
+        assert!(t.block_count() > 1, "expected multiple blocks");
         assert_eq!(count(&t), 5_000);
 
         // Random lookups.
@@ -999,6 +1290,97 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let t = SsTable::open(&path).unwrap(); // index still valid
         assert!(matches!(t.lookup(b"a"), Err(Error::Corruption { .. })));
+    }
+
+    /// A run of `n` keys of 200-byte values: many blocks, so several index
+    /// partitions.
+    fn many_blocks(path: &Path, n: u32) -> Vec<Vec<u8>> {
+        let keys: Vec<Vec<u8>> = (0..n).map(|i| format!("key{i:06}").into_bytes()).collect();
+        let refs: Vec<(&[u8], Record)> = keys
+            .iter()
+            .map(|k| (k.as_slice(), val(&[b'x'; 200])))
+            .collect();
+        write_run(path, &refs);
+        keys
+    }
+
+    /// A paged index answers as the whole one does, holds a fraction of it,
+    /// and caches each partition it reads.
+    #[test]
+    fn test_paged_index_matches_the_whole_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.sst");
+        let keys = many_blocks(&path, 2_000);
+        let whole = SsTable::open(&path).unwrap();
+        let mut paged = SsTable::open_with(&path, true).unwrap();
+        let cache = BlockCache::new(1 << 20);
+        paged.attach_cache(Arc::clone(&cache));
+        assert_eq!(paged.block_count(), whole.block_count());
+        assert!(whole.block_count() > 8 * INDEX_PARTITION);
+        assert!(paged.index_bytes() * 3 < whole.index_bytes());
+
+        for key in &keys {
+            assert_eq!(paged.lookup(key).unwrap(), whole.lookup(key).unwrap());
+            let mut absent = key.clone();
+            absent.push(0);
+            assert_eq!(paged.lookup(&absent).unwrap(), None);
+        }
+        assert_eq!(paged.lookup(b"a").unwrap(), None);
+        assert_eq!(paged.lookup(b"z").unwrap(), None);
+        let partitions = whole.block_count().div_ceil(INDEX_PARTITION);
+        assert!(cache.usage().1 >= partitions, "every partition is cached");
+
+        // Scans from every block boundary and between them.
+        for start in keys.iter().step_by(7) {
+            let read = |t: &SsTable| {
+                let mut cursor = t.cursor_from(Bound::Included(start.as_slice()));
+                let mut out = Vec::new();
+                while let Some((k, _)) = cursor.next_entry() {
+                    // Without a cache the first block's keys below the start
+                    // come out too; the caller skips them.
+                    if k >= *start {
+                        out.push(k);
+                    }
+                }
+                assert!(cursor.take_error().is_none());
+                out
+            };
+            assert_eq!(read(&paged), read(&whole));
+        }
+        assert_eq!(count(&paged), 2_000);
+    }
+
+    /// A byte of the index changed in the file after the run was opened is
+    /// caught when its partition is read, as a data block's would be.
+    #[test]
+    fn test_paged_index_catches_a_changed_partition() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.sst");
+        let keys = many_blocks(&path, 2_000);
+        let paged = SsTable::open_with(&path, true).unwrap();
+
+        let mut bytes = std::fs::read(&path).unwrap();
+        let footer = &bytes[bytes.len() - FOOTER_LEN..];
+        let index_offset = u64::from_le_bytes(footer[8..16].try_into().unwrap()) as usize;
+        // The fourth byte of the first record's key: in partition 0.
+        bytes[index_offset + 7] ^= 0x01;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let checksum = "index partition checksum mismatch";
+        assert!(matches!(
+            paged.lookup(&keys[0]),
+            Err(Error::Corruption { reason }) if reason == checksum
+        ));
+        let mut cursor = paged.cursor();
+        while cursor.next_entry().is_some() {}
+        assert!(matches!(
+            cursor.take_error(),
+            Some(Error::Corruption { reason }) if reason == checksum
+        ));
+        // The other partitions still serve.
+        assert!(paged.lookup(keys.last().unwrap()).unwrap().is_some());
+        // Opened again, the run is refused as before.
+        assert!(SsTable::open_with(&path, true).is_err());
     }
 
     #[test]

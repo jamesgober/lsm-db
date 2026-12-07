@@ -53,6 +53,8 @@ pub struct LsmConfig {
     /// A cache shared with other engines, used instead of one of
     /// `block_cache_capacity` bytes.
     shared_cache: Option<BlockCache>,
+    /// Runs' block indexes are read through the block cache in partitions.
+    cache_index: bool,
 }
 
 /// A block cache that several engines share.
@@ -318,6 +320,53 @@ impl LsmConfig {
             None => self.block_cache_capacity,
         }
     }
+
+    /// Hold each run's block index in the block cache, in partitions of 64
+    /// block handles, instead of whole in memory for the run's life. Since
+    /// 1.11; off by default.
+    ///
+    /// A run's index has one handle (the block's last key, its place, and
+    /// its checksum) per 4 KiB data block, so it grows with the data: about
+    /// 2 to 3% of the data's size for keys of a few dozen bytes. With this
+    /// on, the engine keeps only a top level per run (one entry per
+    /// partition, about a 64th of the index) and reads a partition through
+    /// the block cache when a lookup or scan needs it, so the cache's
+    /// capacity bounds the index too. A partition read from the file is
+    /// checked against a checksum taken when the run was opened.
+    ///
+    /// Cost: a cached lookup takes one more cache lookup; one whose
+    /// partition is not cached reads it from the file first (a few KiB).
+    /// Partitions are cached on their first read and outlast data blocks in
+    /// the cache. With a zero-capacity block cache the setting is ignored
+    /// and the index is held whole. The run files do not change.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use lsm_db::{Lsm, LsmConfig};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let db = Lsm::open_with(dir.path(), LsmConfig::new().cache_index(true))?;
+    /// db.put(b"k", b"v")?;
+    /// db.flush()?;
+    /// assert_eq!(db.get(b"k")?, Some(b"v".to_vec()));
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[inline]
+    #[must_use]
+    pub const fn cache_index(mut self, on: bool) -> Self {
+        self.cache_index = on;
+        self
+    }
+
+    /// Whether [`cache_index`](Self::cache_index) is on. Since 1.11.
+    #[inline]
+    #[must_use]
+    pub const fn cache_index_enabled(&self) -> bool {
+        self.cache_index
+    }
 }
 
 impl Default for LsmConfig {
@@ -329,6 +378,7 @@ impl Default for LsmConfig {
             compaction_trigger: DEFAULT_COMPACTION_TRIGGER,
             block_cache_capacity: DEFAULT_BLOCK_CACHE_CAPACITY,
             shared_cache: None,
+            cache_index: false,
         }
     }
 }

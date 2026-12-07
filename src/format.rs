@@ -364,6 +364,12 @@ impl<'a> IndexEntries<'a> {
         }
     }
 
+    /// The offset in the index bytes of the next entry.
+    #[cfg(feature = "std")]
+    pub(crate) const fn position(&self) -> usize {
+        self.pos
+    }
+
     fn parse_next(&mut self) -> Result<IndexEntry<'a>> {
         let key_len = read_u32(self.bytes, &mut self.pos)?;
         if key_len as usize > MAX_KEY_LEN {

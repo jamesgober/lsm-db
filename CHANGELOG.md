@@ -18,6 +18,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.11.0] - 2026-12-04
+
+The runs' block indexes can be held in the block cache, in partitions, so the cache's capacity bounds them. Off by default; the on-disk format is unchanged.
+
+### Added
+
+- `LsmConfig::cache_index(bool)` and `cache_index_enabled`. With it on, each run keeps a top level of its index in memory (one entry per 64 block handles: the last key, where the 64 records lie in the run file, and a CRC32C of them taken at open) and reads a partition through the block cache when a lookup or scan needs it. A run's index has a handle per 4 KiB data block, so held whole it grows with the data; at 1,000,000 keys of 8 bytes it is 680 KiB whole and 10.6 KiB as a top level. A partition is cached on its first read and survives three sweeps of the eviction hand to a data block's one; the rest of a scan does not cache the partitions it reads. Ignored with a zero-capacity cache.
+
+### Changed
+
+- `MemoryUsage::run_index_bytes` counts the top levels only when `cache_index` is on; the cached partitions are in `block_cache_bytes` and `block_cache_blocks`.
+
+### Security
+
+- A partition read from the file is checked against the CRC32C taken at open, when the whole index block was read and checked against the footer, so a byte of the index changed since the run was opened is an `Error::Corruption` (it was caught before only when it made a data block's checksum or bounds fail).
+
+---
+
 ## [1.10.0] - 2026-12-04
 
 Several engines can share one block cache, and the write buffer's capacity can change while the engine runs. The on-disk format is unchanged.
@@ -670,7 +688,8 @@ Initial scaffold and repository bootstrap. No lsm-db logic yet &mdash; this rele
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.10.0...HEAD
+[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.11.0...HEAD
+[1.11.0]: https://github.com/jamesgober/lsm-db/compare/v1.10.0...v1.11.0
 [1.10.0]: https://github.com/jamesgober/lsm-db/compare/v1.9.0...v1.10.0
 [1.9.0]: https://github.com/jamesgober/lsm-db/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/jamesgober/lsm-db/compare/v1.7.0...v1.8.0

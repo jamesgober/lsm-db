@@ -21,6 +21,13 @@
 //! cache. The rest of a scan, and compaction, read each block once and would
 //! only pollute it, so they bypass it.
 //!
+//! With [`LsmConfig::cache_index`](crate::LsmConfig::cache_index), the
+//! runs' block indexes are held here too, in partitions of
+//! [`INDEX_PARTITION`](crate::sstable::INDEX_PARTITION) handles: a partition
+//! is cached on its first read (not its second, as a data block is) and
+//! survives more sweeps of the eviction hand than a data block does, so
+//! the data blocks a long walk reads go first.
+//!
 //! An engine builds a cache of its own unless its configuration names a
 //! [`crate::BlockCache`] to share with other engines. Run ids are unique in the
 //! process, so engines sharing a cache never share a key; a run dropped from
@@ -30,6 +37,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use crate::record::Record;
+use crate::sstable::BlockHandle;
 
 /// A decoded data block: its entries in ascending key order.
 pub(crate) type DecodedBlock = Vec<(Vec<u8>, Record)>;
@@ -63,24 +71,92 @@ pub(crate) fn charge_of(block: &DecodedBlock) -> usize {
         })
 }
 
-/// Identifies a block: which run, and which block within it. The run id is
-/// unique per [`SsTable`](crate::sstable::SsTable) instance for the lifetime of
-/// an engine, so keys never collide across runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A partition of a run's block index: the handles of up to
+/// [`INDEX_PARTITION`](crate::sstable::INDEX_PARTITION) consecutive blocks.
+pub(crate) type IndexPart = Vec<BlockHandle>;
+
+/// The memory a cached index partition holds, as the cache charges it: its
+/// handles, and each handle's key with 16 bytes for the allocator.
+pub(crate) fn charge_of_index(part: &IndexPart) -> usize {
+    part.iter().fold(
+        std::mem::size_of::<IndexPart>() + std::mem::size_of_val(part.as_slice()),
+        |sum, handle| sum + handle.last_key.len() + 16,
+    )
+}
+
+/// Identifies a block: which run, which block (or index partition) within
+/// it, and which of the two. The run id is unique per
+/// [`SsTable`](crate::sstable::SsTable) instance in the process, so keys
+/// never collide across runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockKey {
     pub(crate) run_id: u64,
     pub(crate) block_idx: u32,
+    /// An index partition rather than a data block.
+    pub(crate) index: bool,
 }
+
+/// Hashed as the two words a key was before it had a kind (the kind in the
+/// block index's top bit, which no run reaches), so the shard maps pay for
+/// no third write.
+impl std::hash::Hash for BlockKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.run_id);
+        state.write_u32(self.block_idx ^ (u32::from(self.index) << 31));
+    }
+}
+
+impl BlockKey {
+    /// Data block `block_idx` of run `run_id`.
+    pub(crate) const fn data(run_id: u64, block_idx: u32) -> Self {
+        BlockKey {
+            run_id,
+            block_idx,
+            index: false,
+        }
+    }
+
+    /// Index partition `part` of run `run_id`.
+    pub(crate) const fn index(run_id: u64, part: u32) -> Self {
+        BlockKey {
+            run_id,
+            block_idx: part,
+            index: true,
+        }
+    }
+}
+
+/// What a slot holds.
+#[derive(Debug, Clone)]
+enum Cached {
+    Data(Arc<DecodedBlock>),
+    Index(Arc<IndexPart>),
+}
+
+/// Sweeps of the eviction hand a data block survives unread after it was
+/// last read, and an index partition. A partition serves every block it
+/// names, so it outlasts them.
+const DATA_CHANCES: u8 = 1;
+const INDEX_CHANCES: u8 = 3;
 
 /// One resident block in a shard.
 #[derive(Debug)]
 struct Slot {
     key: BlockKey,
-    block: Arc<DecodedBlock>,
+    block: Cached,
     /// What the block is charged against the shard's budget.
     charge: usize,
-    /// CLOCK reference bit: set on access, cleared by the eviction hand.
-    referenced: bool,
+    /// CLOCK chances left: set on access, lowered by the eviction hand.
+    referenced: u8,
+}
+
+impl Cached {
+    const fn chances(&self) -> u8 {
+        match self {
+            Cached::Data(_) => DATA_CHANCES,
+            Cached::Index(_) => INDEX_CHANCES,
+        }
+    }
 }
 
 /// One shard: the resident blocks, a CLOCK eviction hand over them, and a
@@ -138,14 +214,14 @@ impl Shard {
         (self.budget / 4).max(self.budget.min(16 * 1024))
     }
 
-    fn get(&mut self, key: BlockKey) -> Option<Arc<DecodedBlock>> {
+    fn get(&mut self, key: BlockKey) -> Option<Cached> {
         let i = *self.index.get(&key)?;
         let slot = self.slots.get_mut(i)?;
-        slot.referenced = true;
-        Some(Arc::clone(&slot.block))
+        slot.referenced = slot.block.chances();
+        Some(slot.block.clone())
     }
 
-    fn insert(&mut self, key: BlockKey, block: Arc<DecodedBlock>, charge: usize) {
+    fn insert(&mut self, key: BlockKey, block: Cached, charge: usize) {
         if charge > self.max_charge() {
             return; // too large to cache, or the shard is disabled
         }
@@ -157,24 +233,26 @@ impl Shard {
         }
         self.bytes += charge;
         let _ = self.index.insert(key, self.slots.len());
+        let referenced = block.chances();
         self.slots.push(Slot {
             key,
             block,
             charge,
-            referenced: true,
+            referenced,
         });
     }
 
-    /// Evict the block the CLOCK hand reaches first with its reference bit
-    /// clear, clearing the bits it passes. Ends within two sweeps.
+    /// Evict the block the CLOCK hand reaches first with no chances left,
+    /// taking one from each block it passes. Ends within
+    /// `INDEX_CHANCES + 1` sweeps.
     fn evict_one(&mut self) {
-        for _ in 0..2 * self.slots.len() {
+        for _ in 0..(usize::from(INDEX_CHANCES) + 1) * self.slots.len() {
             if self.hand >= self.slots.len() {
                 self.hand = 0;
             }
             let slot = &mut self.slots[self.hand];
-            if slot.referenced {
-                slot.referenced = false;
+            if slot.referenced > 0 {
+                slot.referenced -= 1;
                 self.hand += 1;
             } else {
                 self.remove(self.hand);
@@ -277,8 +355,23 @@ impl BlockCache {
             .admit(key)
     }
 
-    /// Fetch a cached block, marking it recently used.
+    /// Fetch a cached data block, marking it recently used.
     pub(crate) fn get(&self, key: BlockKey) -> Option<Arc<DecodedBlock>> {
+        match self.get_cached(key)? {
+            Cached::Data(block) => Some(block),
+            Cached::Index(_) => None,
+        }
+    }
+
+    /// Fetch a cached index partition, marking it recently used.
+    pub(crate) fn get_index(&self, key: BlockKey) -> Option<Arc<IndexPart>> {
+        match self.get_cached(key)? {
+            Cached::Index(part) => Some(part),
+            Cached::Data(_) => None,
+        }
+    }
+
+    fn get_cached(&self, key: BlockKey) -> Option<Cached> {
         if !self.enabled {
             return None;
         }
@@ -291,6 +384,16 @@ impl BlockCache {
     /// Insert a freshly-decoded block, charged `charge` bytes (see
     /// [`charge_of`]).
     pub(crate) fn insert(&self, key: BlockKey, block: Arc<DecodedBlock>, charge: usize) {
+        self.insert_cached(key, Cached::Data(block), charge);
+    }
+
+    /// Insert an index partition, charged as [`charge_of_index`] counts it.
+    pub(crate) fn insert_index(&self, key: BlockKey, part: Arc<IndexPart>) {
+        let charge = charge_of_index(&part);
+        self.insert_cached(key, Cached::Index(part), charge);
+    }
+
+    fn insert_cached(&self, key: BlockKey, block: Cached, charge: usize) {
         if !self.enabled {
             return;
         }
@@ -335,6 +438,9 @@ impl BlockCache {
         // a mask selects the shard without a division.
         let mut h = key.run_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= u64::from(key.block_idx).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        if key.index {
+            h ^= 0x1656_67B1_9E37_79F9;
+        }
         &self.shards[(h as usize) & (self.shards.len() - 1)]
     }
 }
@@ -353,10 +459,7 @@ mod tests {
     }
 
     fn key(run: u64, blk: u32) -> BlockKey {
-        BlockKey {
-            run_id: run,
-            block_idx: blk,
-        }
+        BlockKey::data(run, blk)
     }
 
     #[test]
@@ -445,12 +548,12 @@ mod tests {
         // never holds more than its budget.
         let one = charge(&block(1));
         let mut shard = Shard::with_budget(one);
-        shard.insert(key(1, 0), block(1), one);
+        shard.insert(key(1, 0), Cached::Data(block(1)), one);
         assert!(shard.get(key(1, 0)).is_some());
         // Inserting a second key (ref bit of the first is set, so one sweep
         // clears it, then it is evicted).
-        shard.insert(key(1, 1), block(2), one);
-        shard.insert(key(1, 2), block(3), one);
+        shard.insert(key(1, 1), Cached::Data(block(2)), one);
+        shard.insert(key(1, 2), Cached::Data(block(3)), one);
         // At most one resident; the most recently inserted is present.
         assert!(shard.get(key(1, 2)).is_some());
         let resident = [key(1, 0), key(1, 1), key(1, 2)]
@@ -459,6 +562,36 @@ mod tests {
             .count();
         assert_eq!(resident, 1, "a one-block budget holds exactly one block");
         assert_eq!(shard.bytes, one);
+    }
+
+    /// An index partition outlasts a data block in a full shard: the hand
+    /// takes the data block first, and a partition is cached on its first
+    /// read.
+    #[test]
+    fn test_an_index_partition_outlasts_data_blocks() {
+        let part: Arc<IndexPart> = Arc::new(Vec::new());
+        let one = charge(&block(1));
+        let mut shard = Shard::with_budget(charge_of_index(&part) + one);
+        shard.insert(
+            BlockKey::index(1, 0),
+            Cached::Index(Arc::clone(&part)),
+            charge_of_index(&part),
+        );
+        for blk in 0..3 {
+            shard.insert(key(1, blk), Cached::Data(block(blk as u8)), one);
+        }
+        assert!(shard.get(BlockKey::index(1, 0)).is_some());
+        assert!(shard.get(key(1, 2)).is_some());
+        assert!(shard.get(key(1, 0)).is_none());
+
+        let c = BlockCache::new(1 << 20);
+        c.insert_index(BlockKey::index(7, 3), Arc::clone(&part));
+        assert!(c.get_index(BlockKey::index(7, 3)).is_some());
+        // Kinds never answer for each other.
+        assert!(c.get(BlockKey::data(7, 3)).is_none());
+        assert!(c.get_index(BlockKey::data(7, 3)).is_none());
+        c.forget_run(7);
+        assert!(c.get_index(BlockKey::index(7, 3)).is_none());
     }
 
     #[test]

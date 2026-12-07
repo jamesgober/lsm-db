@@ -64,7 +64,8 @@ impl MemoryUsage {
         self.memtable_reserved_bytes
     }
 
-    /// Decoded blocks in the block cache.
+    /// Decoded blocks in the block cache, with the index partitions it holds
+    /// when [`LsmConfig::cache_index`](crate::LsmConfig::cache_index) is on.
     #[must_use]
     pub const fn block_cache_blocks(&self) -> usize {
         self.block_cache_blocks
@@ -100,7 +101,10 @@ impl MemoryUsage {
     }
 
     /// The heap the live runs' block indexes hold: one entry per data block,
-    /// with the block's last key.
+    /// with the block's last key. With
+    /// [`LsmConfig::cache_index`](crate::LsmConfig::cache_index) (since
+    /// 1.11), the top levels only, one entry per 64 blocks; the partitions
+    /// are in the block cache's figures.
     #[must_use]
     pub const fn run_index_bytes(&self) -> usize {
         self.run_index_bytes
