@@ -100,6 +100,11 @@ struct Engine {
     retired: Mutex<Vec<Weak<SsTable>>>,
     /// The heap a running compaction holds; 0 when none runs.
     compaction_bytes: AtomicUsize,
+    /// Replaced runs waiting to be wiped, when the store deletes securely
+    /// ([`LsmConfig::secure_delete`]).
+    graveyard: Option<Arc<crate::wipe::Graveyard>>,
+    /// Held by [`Lsm::compact`], so two calls merge one after the other.
+    manual: Mutex<()>,
     /// Make the next compaction of this engine panic. Test-only.
     #[cfg(test)]
     inject_panic: AtomicBool,
@@ -274,7 +279,9 @@ impl Lsm {
         }
         // Open the write-ahead log before anything in the directory changes,
         // so a damaged log refuses the open with nothing removed.
-        let mut durability = Durability::open(&dir)?;
+        let secure = config.secure_delete_enabled();
+        let graveyard = secure.then(|| Arc::new(crate::wipe::Graveyard::default()));
+        let mut durability = Durability::open(&dir, secure)?;
         let (run_names, manifest_seq) = match manifest {
             Some(m) => (m.runs, m.next_seq),
             None => {
@@ -330,6 +337,7 @@ impl Lsm {
             };
             table.attach_filter(filter);
             table.attach_cache(Arc::clone(&cache));
+            table.attach_graveyard(graveyard.clone());
             runs.push(Arc::new(table));
         }
 
@@ -343,13 +351,14 @@ impl Lsm {
             let entry = entry.map_err(|e| Error::io("read directory entry", e))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.ends_with(".tmp") {
-                fs::remove_file(entry.path()).map_err(|e| Error::io("remove temporary file", e))?;
+                crate::wipe::remove(&entry.path(), secure)
+                    .map_err(|e| Error::io("remove temporary file", e))?;
                 removed = true;
             } else if let Some(run) = name.strip_suffix(".bloom") {
                 // A bloom sidecar whose run is not live is an orphan (e.g. from a
                 // compaction that crashed before its manifest commit).
                 if !live.contains(run) {
-                    fs::remove_file(entry.path())
+                    crate::wipe::remove(&entry.path(), secure)
                         .map_err(|e| Error::io("remove orphan bloom sidecar", e))?;
                     removed = true;
                 }
@@ -359,7 +368,8 @@ impl Lsm {
                     .ok_or_else(|| Error::corruption("run sequence number at its maximum"))?;
                 next_seq = next_seq.max(after);
                 if !live.contains(name.as_str()) {
-                    fs::remove_file(entry.path()).map_err(|e| Error::io("remove orphan run", e))?;
+                    crate::wipe::remove(&entry.path(), secure)
+                        .map_err(|e| Error::io("remove orphan run", e))?;
                     removed = true;
                 }
             }
@@ -392,6 +402,8 @@ impl Lsm {
             memtable_capacity: AtomicUsize::new(memtable_capacity),
             retired: Mutex::new(Vec::new()),
             compaction_bytes: AtomicUsize::new(0),
+            graveyard,
+            manual: Mutex::new(()),
             #[cfg(test)]
             inject_panic: AtomicBool::new(false),
         });
@@ -768,7 +780,65 @@ impl Lsm {
     /// # }
     /// ```
     pub fn flush(&self) -> Result<()> {
-        self.engine.flush()
+        self.engine.flush()?;
+        self.engine.wipe_replaced()
+    }
+
+    /// Merge every run into one now, after flushing the write buffer: the
+    /// output keeps only the newest version of each key and no deletion
+    /// marker, so a value deleted or overwritten before the call is in no
+    /// live run after it. Waits for a background compaction under way, then
+    /// merges what is left. Writes made meanwhile stay in newer runs.
+    ///
+    /// With [`LsmConfig::secure_delete`] the replaced runs are wiped before
+    /// this returns, except one a read still holds, which is wiped once it
+    /// is released (by the compactor, or at the next flush, compaction, or
+    /// close). Since 1.12.
+    ///
+    /// Cost: one compaction of the whole store: it reads every run and
+    /// writes the live data once (twice, counting the zeros, with secure
+    /// deletion). Reads and writes go on meanwhile.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = tempfile::tempdir()?;
+    /// let db = lsm_db::Lsm::open(dir.path())?;
+    /// db.put(b"a", b"1")?;
+    /// db.flush()?;
+    /// db.put(b"a", b"2")?;
+    /// db.compact()?;
+    /// assert_eq!(db.get(b"a")?, Some(b"2".to_vec()));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`flush`](Self::flush), and [`Error::Io`] when the merge cannot
+    /// write its run or a replaced run cannot be wiped (it is wiped again at
+    /// the next call, or as an orphan at the next open).
+    pub fn compact(&self) -> Result<()> {
+        let _one = self.engine.manual.lock().unwrap_or_else(|p| p.into_inner());
+        self.engine.flush()?;
+        while !self.engine.compact_once()? {
+            // The background compactor is merging: wait for it to end, then
+            // merge what it did not take.
+            let mut state = self
+                .engine
+                .compaction
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            while state.running {
+                state = self
+                    .engine
+                    .cond
+                    .wait(state)
+                    .unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        self.engine.wipe_replaced()
     }
 
     /// Every key that starts with `prefix`, with its value, in ascending key
@@ -908,14 +978,15 @@ impl Lsm {
         if let Some(handle) = self.compactor.take() {
             let _ = handle.join();
         }
-        self.engine.flush()
+        self.engine.flush()?;
+        self.engine.wipe_replaced()
     }
 
     /// Run one compaction synchronously. Test-only; production compaction is the
     /// background thread.
     #[cfg(test)]
     pub(crate) fn compact_now(&self) -> Result<()> {
-        self.engine.compact_once()
+        self.engine.compact_once().map(|_| ())
     }
 
     /// The number of live on-disk runs. Test-only.
@@ -1101,12 +1172,15 @@ impl Engine {
         let final_path = self.dir.join(&name);
         // Until the manifest names the run, every file this flush makes is
         // removed on an error.
-        let mut cleanup = Cleanup::new([
-            tmp.clone(),
-            final_path.clone(),
-            bloom::sidecar_path(&final_path),
-            bloom::sidecar_tmp_path(&final_path),
-        ]);
+        let mut cleanup = Cleanup::new(
+            [
+                tmp.clone(),
+                final_path.clone(),
+                bloom::sidecar_path(&final_path),
+                bloom::sidecar_tmp_path(&final_path),
+            ],
+            self.graveyard.is_some(),
+        );
 
         // The memtable stays as it is until the manifest names the new run:
         // a flush that fails anywhere before leaves every write readable,
@@ -1168,6 +1242,7 @@ impl Engine {
         let mut table = SsTable::open_with(final_path, self.paged_index)?;
         table.attach_filter(filter);
         table.attach_cache(Arc::clone(&self.cache));
+        table.attach_graveyard(self.graveyard.clone());
         Ok(table)
     }
 
@@ -1211,9 +1286,10 @@ impl Engine {
         usage
     }
 
-    fn compact_once(&self) -> Result<()> {
+    /// Run one compaction; `Ok(false)` when another is already running.
+    fn compact_once(&self) -> Result<bool> {
         if self.compacting.swap(true, Ordering::AcqRel) {
-            return Ok(()); // another compaction is already running
+            return Ok(false); // another compaction is already running
         }
         // Cleared however the compaction ends, a panic included.
         struct Running<'a>(&'a AtomicBool);
@@ -1231,7 +1307,17 @@ impl Engine {
             }
         }
         let _holding = Holding(&self.compaction_bytes);
-        self.compact_inner()
+        self.compact_inner().map(|()| true)
+    }
+
+    /// Wipe the replaced runs no read holds any longer (secure deletion).
+    fn wipe_replaced(&self) -> Result<()> {
+        match &self.graveyard {
+            Some(graveyard) => graveyard
+                .wipe()
+                .map_err(|e| Error::io("wipe a replaced run", e)),
+            None => Ok(()),
+        }
     }
 
     fn compact_inner(&self) -> Result<()> {
@@ -1261,12 +1347,15 @@ impl Engine {
         let final_path = self.dir.join(&name);
         // Every file this compaction makes is removed unless the manifest
         // names the output, on an error and on a panic alike.
-        let mut cleanup = Cleanup::new([
-            tmp.clone(),
-            final_path.clone(),
-            bloom::sidecar_path(&final_path),
-            bloom::sidecar_tmp_path(&final_path),
-        ]);
+        let mut cleanup = Cleanup::new(
+            [
+                tmp.clone(),
+                final_path.clone(),
+                bloom::sidecar_path(&final_path),
+                bloom::sidecar_tmp_path(&final_path),
+            ],
+            self.graveyard.is_some(),
+        );
         let mut filter = bloom::builder(capacity);
         {
             let mut writer = SsTableWriter::create(&tmp)?;
@@ -1306,6 +1395,7 @@ impl Engine {
         let mut output = SsTable::open_with(&final_path, self.paged_index)?;
         output.attach_filter(filter);
         output.attach_cache(Arc::clone(&self.cache));
+        output.attach_graveyard(self.graveyard.clone());
         let output = Arc::new(output);
 
         // Swap: drop the inputs, keep any runs flushed during the merge, append
@@ -1373,11 +1463,17 @@ impl Engine {
 struct Cleanup {
     paths: [PathBuf; 4],
     armed: bool,
+    /// Wipe the files rather than unlink them.
+    secure: bool,
 }
 
 impl Cleanup {
-    fn new(paths: [PathBuf; 4]) -> Self {
-        Cleanup { paths, armed: true }
+    fn new(paths: [PathBuf; 4], secure: bool) -> Self {
+        Cleanup {
+            paths,
+            armed: true,
+            secure,
+        }
     }
 
     /// Keep the files: the manifest names them.
@@ -1392,7 +1488,7 @@ impl Drop for Cleanup {
             // Best effort: what stays behind is an orphan the next open
             // removes.
             for path in &self.paths {
-                let _ = fs::remove_file(path);
+                let _ = crate::wipe::remove(path, self.secure);
             }
         }
     }
@@ -1416,14 +1512,18 @@ fn compactor_loop(engine: &Engine) {
         // A panic inside the merge (a bug, or a run crafted to cause one)
         // ends this attempt, not the thread: it is reported like an error
         // and the next trigger tries again.
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.compact_once()))
-                .unwrap_or_else(|_| {
-                    Err(Error::io(
-                        "run background compaction",
-                        std::io::Error::other("the compaction panicked"),
-                    ))
-                });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ran = engine.compact_once()?;
+            // What a read still held is wiped at the next flush, compaction,
+            // or close.
+            engine.wipe_replaced()
+        }))
+        .unwrap_or_else(|_| {
+            Err(Error::io(
+                "run background compaction",
+                std::io::Error::other("the compaction panicked"),
+            ))
+        });
 
         {
             let mut state = engine.compaction.lock().unwrap_or_else(|p| p.into_inner());
@@ -1588,6 +1688,178 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// A secret no other test writes, so a scan of the files finds only it.
+    const SECRET: &[u8] = b"a value only the secure deletion tests store, 3b9e";
+
+    /// True when a file in `dir` holds `needle` (the lock file aside).
+    fn holds(dir: &Path, needle: &[u8]) -> bool {
+        fs::read_dir(dir).unwrap().any(|e| {
+            let path = e.unwrap().path();
+            path.file_name().is_some_and(|n| n != "LOCK")
+                && path.is_file()
+                && fs::read(&path)
+                    .unwrap()
+                    .windows(needle.len())
+                    .any(|w| w == needle)
+        })
+    }
+
+    /// A second name for every run file in `dir`, in `links`: after the
+    /// store removes a run, its link shows what the removal left in the
+    /// run's blocks.
+    fn link_runs(dir: &Path, links: &Path) -> Vec<PathBuf> {
+        fs::create_dir_all(links).unwrap();
+        let mut made = Vec::new();
+        for name in file_names(dir) {
+            if manifest::seq_of(&name).is_some() {
+                let link = links.join(&name);
+                fs::hard_link(dir.join(&name), &link).unwrap();
+                made.push(link);
+            }
+        }
+        made
+    }
+
+    fn secure_db(dir: &Path) -> Lsm {
+        Lsm::open_with(
+            dir,
+            LsmConfig::new()
+                .compaction_trigger(usize::MAX)
+                .secure_delete(true),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_compact_wipes_a_deleted_value_from_every_file() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("db");
+        let db = secure_db(&dir);
+        db.put(b"gone", SECRET).unwrap();
+        db.put(b"kept", b"1").unwrap();
+        db.flush().unwrap();
+        db.put(b"other", b"2").unwrap();
+        db.flush().unwrap();
+        let links = link_runs(&dir, &root.path().join("links"));
+        assert_eq!(links.len(), 2);
+        assert!(holds(&dir, SECRET));
+        db.delete(b"gone").unwrap();
+        db.compact().unwrap();
+        assert_eq!(db.run_count(), 1);
+        assert!(!holds(&dir, SECRET));
+        // The replaced runs were zeroed, not only unlinked.
+        for link in &links {
+            let left = fs::read(link).unwrap();
+            assert!(!left.is_empty());
+            assert!(left.iter().all(|&b| b == 0), "{link:?} not zeroed");
+        }
+        assert_eq!(db.get(b"gone").unwrap(), None);
+        assert_eq!(db.get(b"kept").unwrap(), Some(b"1".to_vec()));
+        drop(db);
+        let db = secure_db(&dir);
+        assert_eq!(db.get(b"gone").unwrap(), None);
+        assert_eq!(db.get(b"other").unwrap(), Some(b"2".to_vec()));
+    }
+
+    #[test]
+    fn test_a_run_a_read_holds_is_wiped_once_released() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("db");
+        let db = secure_db(&dir);
+        db.put(b"a", SECRET).unwrap();
+        db.flush().unwrap();
+        db.put(b"a", b"new").unwrap();
+        db.flush().unwrap();
+        let links = link_runs(&dir, &root.path().join("links"));
+        // A read in flight keeps the older run open.
+        let held = db.engine.read_guard().runs.last().cloned().unwrap();
+        db.compact().unwrap();
+        let graveyard = db.engine.graveyard.as_ref().unwrap();
+        assert!(holds(&dir, SECRET), "still held");
+        drop(held);
+        assert_eq!(graveyard.len(), 2, "the run and its sidecar wait");
+        db.flush().unwrap();
+        assert_eq!(graveyard.len(), 0);
+        assert!(!holds(&dir, SECRET));
+        assert!(
+            links
+                .iter()
+                .all(|l| fs::read(l).unwrap().iter().all(|&b| b == 0))
+        );
+    }
+
+    #[test]
+    fn test_compact_waits_for_the_background_merge_and_takes_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Lsm::open_with(
+            dir.path(),
+            LsmConfig::new().compaction_trigger(2).secure_delete(true),
+        )
+        .unwrap();
+        for i in 0..20u32 {
+            db.put(i.to_be_bytes(), [7u8; 512]).unwrap();
+            db.flush().unwrap();
+            if i % 3 == 0 {
+                db.delete((i / 2).to_be_bytes()).unwrap();
+            }
+        }
+        db.compact().unwrap();
+        assert_eq!(db.run_count(), 1);
+        // Key k is deleted at step 2k or 2k + 1, after its put.
+        let deleted = [0u32, 1, 3, 4, 6, 7, 9];
+        for i in 0..20u32 {
+            let got = db.get(i.to_be_bytes()).unwrap();
+            assert_eq!(got.is_none(), deleted.contains(&i), "key {i}");
+        }
+        assert!(db.take_compaction_error().is_none());
+        drop(db);
+        // Only the live run, its sidecar, the manifest, and the lock remain.
+        let names = file_names(dir.path());
+        assert!(
+            names
+                .iter()
+                .filter(|n| manifest::seq_of(n).is_some())
+                .count()
+                == 1,
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn test_an_orphan_is_wiped_at_open() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("db");
+        drop(secure_db(&dir));
+        let orphan = dir.join(manifest::run_filename(9_999));
+        fs::write(&orphan, SECRET).unwrap();
+        let link = root.path().join("link");
+        fs::hard_link(&orphan, &link).unwrap();
+        drop(secure_db(&dir));
+        assert!(!orphan.exists());
+        assert!(fs::read(&link).unwrap().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_without_secure_delete_a_compaction_only_unlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("db");
+        let db = Lsm::open_with(&dir, LsmConfig::new().compaction_trigger(usize::MAX)).unwrap();
+        db.put(b"gone", SECRET).unwrap();
+        db.flush().unwrap();
+        db.delete(b"gone").unwrap();
+        db.flush().unwrap();
+        let links = link_runs(&dir, &root.path().join("links"));
+        db.compact().unwrap();
+        assert!(!holds(&dir, SECRET));
+        // The control: the removed run's blocks still hold the value.
+        assert!(links.iter().any(|l| {
+            fs::read(l)
+                .unwrap()
+                .windows(SECRET.len())
+                .any(|w| w == SECRET)
+        }));
     }
 
     /// Every run the manifest on disk names exists.

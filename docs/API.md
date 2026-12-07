@@ -463,6 +463,43 @@ assert_eq!(db.get(b"k")?, Some(b"v".to_vec()));
 # }
 ```
 
+#### `Lsm::compact`
+
+```rust
+pub fn compact(&self) -> Result<()>
+```
+
+Since 1.12. Flush the write buffer, then merge every run into one now. The
+output keeps only the newest version of each key and no deletion marker, so a
+value deleted or overwritten before the call is in no live run after it. A
+background compaction under way is waited for, then what it left is merged.
+Writes made meanwhile stay in newer runs.
+
+With [`secure_delete`](#lsmconfig) the replaced runs are overwritten with
+zeros before this returns, except a run a read still holds, which is wiped
+once released (by the compactor, or at the next flush, compaction, or close).
+
+Cost: a compaction of the whole store; it reads every run and writes the live
+data once (and the replaced runs' bytes again as zeros, with secure deletion).
+Reads and writes go on meanwhile.
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let dir = tempfile::tempdir()?;
+let db = lsm_db::Lsm::open_with(dir.path(), lsm_db::LsmConfig::new().secure_delete(true))?;
+db.put(b"k", b"secret")?;
+db.flush()?;
+db.delete(b"k")?;
+db.compact()?; // the run that held "secret" is zeroed and removed
+assert_eq!(db.get(b"k")?, None);
+# Ok(())
+# }
+```
+
+**Returns** `Ok(())`, or [`Error::Io`](#error--result) when the flush or the
+merge cannot write, or a replaced run cannot be wiped (it is tried again at the
+next call, or as an orphan at the next open).
+
 #### `Lsm::close`
 
 ```rust
@@ -711,6 +748,8 @@ Tier-2 tuning parameters, passed to [`Lsm::open_with`](#lsmopen_with). Build wit
 | `.block_cache_capacity_bytes(&self) -> usize` | Read the block-cache capacity: the shared cache's when one is named. |
 | `.cache_index(on: bool) -> LsmConfig` | Since 1.11. Hold each run's block index in the block cache, in partitions of 64 handles, with a top level in memory, instead of whole for the run's life. Off by default; ignored with a zero-capacity cache. Consumes and returns `self`. |
 | `.cache_index_enabled(&self) -> bool` | Since 1.11. Whether `.cache_index` is on. |
+| `.secure_delete(on: bool) -> LsmConfig` | Since 1.12. Overwrite every file the store removes with zeros, and sync it, before unlinking it: replaced runs and their sidecars, failed outputs, orphans at open, and the `durability` log after a flush. Off by default. A compaction then writes about twice as much. Consumes and returns `self`. |
+| `.secure_delete_enabled(&self) -> bool` | Since 1.12. Whether `.secure_delete` is on. |
 
 The capacity counts key and value bytes only, not per-entry bookkeeping, so peak
 resident memory is somewhat higher than the configured number. A capacity of `0`

@@ -18,6 +18,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.12.0] - 2026-12-07
+
+Secure deletion: a store can overwrite every file it removes with zeros before unlinking it, and `Lsm::compact` merges every run on demand. Off by default; the on-disk format is unchanged.
+
+### Added
+
+- `LsmConfig::secure_delete(bool)` and `secure_delete_enabled`. With it on, the runs a compaction replaces and their filter sidecars, the output of a failed flush or compaction, the orphans an open reclaims, and (with `durability`) the write-ahead log emptied after a flush are overwritten with zeros and synced before they are unlinked. A replaced run is wiped once the last read using it has finished, off that read's thread: by the compactor after each compaction, or at the next `flush`, `compact`, or close. A run that cannot be wiped stays queued, and is wiped as an orphan at the next open if the process ends first. Cost: a compaction writes the replaced runs' bytes a second time, as zeros, and syncs them; compacting four runs of about 1 MiB each took 48 ms against 38 ms without it. Reads and the write path are unchanged.
+- `Lsm::compact()`: flush the write buffer and merge every run into one now, waiting for a background compaction under way and then merging what it left. A value deleted or overwritten before the call is in no live run after it; with `secure_delete` the replaced runs are wiped before it returns, except one a read still holds.
+
+### Security
+
+- What secure deletion cannot reach: a copy-on-write file system, a disk that remaps blocks (SSD wear levelling), or a snapshot may keep the old bytes. The manifest is still replaced by a rename; it names runs only.
+
+---
+
 ## [1.11.0] - 2026-12-04
 
 The runs' block indexes can be held in the block cache, in partitions, so the cache's capacity bounds them. Off by default; the on-disk format is unchanged.
@@ -688,7 +703,8 @@ Initial scaffold and repository bootstrap. No lsm-db logic yet &mdash; this rele
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.11.0...HEAD
+[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.12.0...HEAD
+[1.12.0]: https://github.com/jamesgober/lsm-db/compare/v1.11.0...v1.12.0
 [1.11.0]: https://github.com/jamesgober/lsm-db/compare/v1.10.0...v1.11.0
 [1.10.0]: https://github.com/jamesgober/lsm-db/compare/v1.9.0...v1.10.0
 [1.9.0]: https://github.com/jamesgober/lsm-db/compare/v1.8.0...v1.9.0

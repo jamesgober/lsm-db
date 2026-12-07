@@ -55,6 +55,8 @@ pub struct LsmConfig {
     shared_cache: Option<BlockCache>,
     /// Runs' block indexes are read through the block cache in partitions.
     cache_index: bool,
+    /// Removed files are overwritten with zeros before they are unlinked.
+    secure_delete: bool,
 }
 
 /// A block cache that several engines share.
@@ -367,6 +369,57 @@ impl LsmConfig {
     pub const fn cache_index_enabled(&self) -> bool {
         self.cache_index
     }
+
+    /// Overwrite every file the store removes with zeros, and sync it,
+    /// before unlinking it (off by default). Since 1.12.
+    ///
+    /// It covers the runs a compaction replaces and their filter sidecars,
+    /// the output of a flush or compaction that failed, the orphans an open
+    /// reclaims, and, with the `durability` feature, the write-ahead log
+    /// emptied after each flush. A replaced run is wiped once the last read
+    /// using it has finished, off that read's thread: by the compactor, or
+    /// at the next [`flush`](crate::Lsm::flush),
+    /// [`compact`](crate::Lsm::compact), or close. A deleted or overwritten
+    /// value leaves the disk when a compaction merges the run that held it
+    /// ([`Lsm::compact`](crate::Lsm::compact) does so on demand).
+    ///
+    /// Cost: a compaction writes the bytes of the runs it replaces a second
+    /// time (as zeros) and syncs them, so it writes about twice as much.
+    /// Reads and the write path are unchanged.
+    ///
+    /// What it cannot reach: a copy-on-write file system, a disk that
+    /// remaps blocks (SSD wear levelling), or a snapshot may keep the old
+    /// bytes. The manifest is replaced by a rename, and names runs only.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use lsm_db::{Lsm, LsmConfig};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let db = Lsm::open_with(dir.path(), LsmConfig::new().secure_delete(true))?;
+    /// db.put(b"k", b"secret")?;
+    /// db.flush()?;
+    /// db.delete(b"k")?;
+    /// db.compact()?; // the run that held "secret" is zeroed and removed
+    /// assert_eq!(db.get(b"k")?, None);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[inline]
+    #[must_use]
+    pub const fn secure_delete(mut self, on: bool) -> Self {
+        self.secure_delete = on;
+        self
+    }
+
+    /// Whether [`secure_delete`](Self::secure_delete) is on. Since 1.12.
+    #[inline]
+    #[must_use]
+    pub const fn secure_delete_enabled(&self) -> bool {
+        self.secure_delete
+    }
 }
 
 impl Default for LsmConfig {
@@ -379,6 +432,7 @@ impl Default for LsmConfig {
             block_cache_capacity: DEFAULT_BLOCK_CACHE_CAPACITY,
             shared_cache: None,
             cache_index: false,
+            secure_delete: false,
         }
     }
 }
