@@ -18,6 +18,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.12.1] - 2026-12-07
+
+Two fixes to secure deletion. No API or format change.
+
+### Fixed
+
+- **`Lsm::compact` could return before the replaced runs were wiped.** When the background compactor had taken the queue of replaced runs and was still overwriting them, `compact` found the queue empty and returned at once, so a deleted value could still be on disk after the call. A wipe now holds a lock for its whole run, so a second call waits for the files the first one took, then wipes what is left. A file that could not be wiped is still returned as an error, by the call that failed or by the next one, which tries it again.
+- **A run a read let go of after a compaction waited for the next flush, compaction, or close to be wiped,** which in a store taking no writes could be a long time. Releasing the last read of a replaced run now wakes the compactor, which wipes it then, still off the reader's thread.
+
+### Security
+
+- Cost: the thread that releases the last read of a replaced run takes one more short lock and wakes the compactor (once per replaced run, a few microseconds, estimated). `compact` may wait for a wipe the compactor has under way, which it needs to keep its promise.
+
+---
+
 ## [1.12.0] - 2026-12-07
 
 Secure deletion: a store can overwrite every file it removes with zeros before unlinking it, and `Lsm::compact` merges every run on demand. Off by default; the on-disk format is unchanged.
@@ -703,7 +718,8 @@ Initial scaffold and repository bootstrap. No lsm-db logic yet &mdash; this rele
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.12.0...HEAD
+[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.12.1...HEAD
+[1.12.1]: https://github.com/jamesgober/lsm-db/compare/v1.12.0...v1.12.1
 [1.12.0]: https://github.com/jamesgober/lsm-db/compare/v1.11.0...v1.12.0
 [1.11.0]: https://github.com/jamesgober/lsm-db/compare/v1.10.0...v1.11.0
 [1.10.0]: https://github.com/jamesgober/lsm-db/compare/v1.9.0...v1.10.0

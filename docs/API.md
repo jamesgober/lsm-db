@@ -476,8 +476,11 @@ background compaction under way is waited for, then what it left is merged.
 Writes made meanwhile stay in newer runs.
 
 With [`secure_delete`](#lsmconfig) the replaced runs are overwritten with
-zeros before this returns, except a run a read still holds, which is wiped
-once released (by the compactor, or at the next flush, compaction, or close).
+zeros before this returns, except a run a read still holds, which the
+compactor wipes as soon as the last such read lets go of it. Replaced runs the
+compactor is wiping when this is called are waited for. Before 1.12.1 this
+could return while the compactor was still wiping, and a released run waited
+for the next flush, compaction, or close.
 
 Cost: a compaction of the whole store; it reads every run and writes the live
 data once (and the replaced runs' bytes again as zeros, with secure deletion).

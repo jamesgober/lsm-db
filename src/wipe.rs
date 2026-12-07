@@ -11,7 +11,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// Zeros written per call: large enough that the overwrite runs at disk
 /// speed, small enough to stay off the stack's limits on the heap.
@@ -52,31 +52,66 @@ pub(crate) fn remove(path: &Path, secure: bool) -> io::Result<()> {
 }
 
 /// Files of runs that compaction replaced, put here by the last reader to
-/// let go of each, and wiped off that reader's thread: by the compactor
-/// after each compaction, and by [`Lsm::flush`](crate::Lsm::flush),
-/// [`Lsm::compact`](crate::Lsm::compact), and closing the store.
-#[derive(Debug, Default)]
+/// let go of each, and wiped off that reader's thread: by the compactor,
+/// which [`bury`](Graveyard::bury) wakes, and by
+/// [`Lsm::flush`](crate::Lsm::flush), [`Lsm::compact`](crate::Lsm::compact),
+/// and closing the store.
+#[derive(Default)]
 pub(crate) struct Graveyard {
     paths: Mutex<Vec<PathBuf>>,
+    /// Held across a whole [`wipe`](Graveyard::wipe), so a second call waits
+    /// for the files the first one took instead of finding the queue empty
+    /// and returning while they are still being wiped.
+    wiping: Mutex<()>,
+    /// Wakes the compactor to wipe what was just queued.
+    waker: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Hold each wipe this long after it takes the queue. Test-only.
+    #[cfg(test)]
+    slow: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Debug for Graveyard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Graveyard")
+            .field("paths", &self.paths)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Graveyard {
-    /// Queue `path` to be wiped.
+    /// Call `waker` each time a file is queued. Set once, at open.
+    pub(crate) fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        let _ = self.waker.set(Box::new(waker));
+    }
+
+    /// Queue `path` to be wiped, and wake the compactor to wipe it. Costs
+    /// the caller two short lock holds, never the wipe itself.
     pub(crate) fn bury(&self, path: PathBuf) {
         self.paths
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(path);
+        if let Some(wake) = self.waker.get() {
+            wake();
+        }
     }
 
-    /// Wipe every queued file. One that cannot be wiped stays queued for the
-    /// next call (and, if the process ends first, is wiped as an orphan at
-    /// the next open); the first error is returned.
+    /// Wipe every queued file. Returns once every file queued before the
+    /// call is wiped, or kept after a failure: a wipe already running on
+    /// another thread is waited for first. One that cannot be wiped stays
+    /// queued for the next call (and, if the process ends first, is wiped as
+    /// an orphan at the next open); the first error is returned, by this
+    /// call or by the next one, which tries the file again.
     pub(crate) fn wipe(&self) -> io::Result<()> {
+        let _one = self.wiping.lock().unwrap_or_else(|p| p.into_inner());
         let paths = std::mem::take(&mut *self.paths.lock().unwrap_or_else(|p| p.into_inner()));
         if paths.is_empty() {
             return Ok(());
         }
+        #[cfg(test)]
+        std::thread::sleep(std::time::Duration::from_millis(
+            self.slow.load(std::sync::atomic::Ordering::Relaxed),
+        ));
         let mut first = None;
         let mut kept = Vec::new();
         for path in paths {
@@ -141,5 +176,49 @@ mod tests {
         assert_eq!(graveyard.len(), 0);
         assert!(!dir.path().join("a").exists());
         assert!(!dir.path().join("b").exists());
+    }
+
+    #[test]
+    fn test_a_wipe_waits_for_one_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let graveyard = std::sync::Arc::new(Graveyard::default());
+        let path = dir.path().join("run");
+        fs::write(&path, vec![0xAB; CHUNK]).unwrap();
+        let link = dir.path().join("link");
+        fs::hard_link(&path, &link).unwrap();
+        graveyard.bury(path.clone());
+        graveyard
+            .slow
+            .store(300, std::sync::atomic::Ordering::Relaxed);
+        let first = {
+            let graveyard = std::sync::Arc::clone(&graveyard);
+            std::thread::spawn(move || graveyard.wipe())
+        };
+        // The first wipe has taken the queue and holds the file.
+        while graveyard.len() > 0 {
+            std::thread::yield_now();
+        }
+        graveyard
+            .slow
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        // A second wipe finds the queue empty, but returns only once the
+        // file the first one took is wiped.
+        graveyard.wipe().unwrap();
+        assert!(!path.exists());
+        assert!(fs::read(&link).unwrap().iter().all(|&b| b == 0));
+        first.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_burying_wakes_the_waker() {
+        let graveyard = Graveyard::default();
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&woken);
+        graveyard.set_waker(move || {
+            let _ = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        graveyard.bury(PathBuf::from("a"));
+        graveyard.bury(PathBuf::from("b"));
+        assert_eq!(woken.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 }
