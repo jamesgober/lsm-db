@@ -65,7 +65,7 @@ mod disabled {
         }
 
         #[inline]
-        pub(crate) fn open(_dir: &Path) -> Result<Self> {
+        pub(crate) fn open(_dir: &Path, _secure: bool) -> Result<Self> {
             Ok(Durability)
         }
 
@@ -132,6 +132,8 @@ mod enabled {
         /// open a new one; the next use opens it again.
         wal: Option<Wal>,
         path: PathBuf,
+        /// Wipe the emptied log rather than unlink it (secure deletion).
+        secure: bool,
     }
 
     /// Open the log at `path` with the engine's settings.
@@ -150,12 +152,13 @@ mod enabled {
         }
 
         /// Open (or create) the log in `dir`.
-        pub(crate) fn open(dir: &Path) -> Result<Self> {
+        pub(crate) fn open(dir: &Path, secure: bool) -> Result<Self> {
             let path = dir.join(WAL_FILE);
             let wal = open_wal(&path, "open write-ahead log")?;
             Ok(Durability {
                 wal: Some(wal),
                 path,
+                secure,
             })
         }
 
@@ -204,7 +207,9 @@ mod enabled {
         pub(crate) fn rotate(&mut self) -> Result<()> {
             self.wal = None; // close the handle before removing the file (Windows)
             if crate::fault::check("remove write-ahead log").is_ok() {
-                let _ = std::fs::remove_file(&self.path);
+                // With secure deletion the log is zeroed first: about the
+                // bytes the flush just wrote, under the same lock.
+                let _ = crate::wipe::remove(&self.path, self.secure);
             }
             crate::fault::check("reopen write-ahead log")?;
             self.wal = Some(open_wal(&self.path, "reopen write-ahead log")?);
@@ -390,7 +395,7 @@ mod enabled {
         fn test_log_replay_roundtrip() {
             let dir = tempfile::tempdir().unwrap();
             {
-                let mut d = Durability::open(dir.path()).unwrap();
+                let mut d = Durability::open(dir.path(), false).unwrap();
                 d.log_one(b"a", Entry::Value(b"1")).unwrap();
                 d.log_one(b"a", Entry::Value(b"2")).unwrap();
                 d.log_one(b"b", Entry::Tombstone).unwrap();
@@ -400,7 +405,7 @@ mod enabled {
                 ])
                 .unwrap();
             }
-            let mut d = Durability::open(dir.path()).unwrap();
+            let mut d = Durability::open(dir.path(), false).unwrap();
             let mut mem = MemTable::new();
             d.replay(&mut mem).unwrap();
             assert_eq!(
@@ -421,7 +426,7 @@ mod enabled {
         #[test]
         fn test_rotate_empties_log() {
             let dir = tempfile::tempdir().unwrap();
-            let mut d = Durability::open(dir.path()).unwrap();
+            let mut d = Durability::open(dir.path(), false).unwrap();
             d.log_one(b"a", Entry::Value(b"1")).unwrap();
             d.rotate().unwrap();
 
@@ -430,7 +435,7 @@ mod enabled {
             assert!(mem.is_empty());
 
             // Reopening after rotation also sees an empty log.
-            let mut d2 = Durability::open(dir.path()).unwrap();
+            let mut d2 = Durability::open(dir.path(), false).unwrap();
             let mut mem2 = MemTable::new();
             d2.replay(&mut mem2).unwrap();
             assert!(mem2.is_empty());
@@ -443,7 +448,7 @@ mod enabled {
         fn test_mid_log_damage_is_corruption_and_a_torn_tail_is_cut() {
             let dir = tempfile::tempdir().unwrap();
             {
-                let mut d = Durability::open(dir.path()).unwrap();
+                let mut d = Durability::open(dir.path(), false).unwrap();
                 for k in [b"k0", b"k1", b"k2"] {
                     d.log_one(k, Entry::Value(&[b'v'; 64])).unwrap();
                 }
@@ -455,14 +460,14 @@ mod enabled {
             bytes[middle] ^= 0xFF;
             std::fs::write(&path, &bytes).unwrap();
             assert!(matches!(
-                Durability::open(dir.path()),
+                Durability::open(dir.path(), false),
                 Err(Error::Corruption { .. })
             ));
             assert_eq!(std::fs::read(&path).unwrap(), bytes, "the log is untouched");
 
             // A torn tail: the last record cut short.
             std::fs::write(&path, &good[..good.len() - 3]).unwrap();
-            let mut d = Durability::open(dir.path()).unwrap();
+            let mut d = Durability::open(dir.path(), false).unwrap();
             let mut mem = MemTable::new();
             d.replay(&mut mem).unwrap();
             assert_eq!(mem.len(), 2);
@@ -476,7 +481,7 @@ mod enabled {
         #[test]
         fn test_a_failed_rotation_does_not_wedge_the_log() {
             let dir = tempfile::tempdir().unwrap();
-            let mut d = Durability::open(dir.path()).unwrap();
+            let mut d = Durability::open(dir.path(), false).unwrap();
             d.log_one(b"a", Entry::Value(b"1")).unwrap();
 
             crate::fault::arm("remove write-ahead log");
@@ -526,10 +531,10 @@ mod enabled {
             let dir = tempfile::tempdir().unwrap();
             let value = vec![7u8; 65 << 20];
             {
-                let mut d = Durability::open(dir.path()).unwrap();
+                let mut d = Durability::open(dir.path(), false).unwrap();
                 d.log_one(b"big", Entry::Value(&value)).unwrap();
             }
-            let mut d = Durability::open(dir.path()).unwrap();
+            let mut d = Durability::open(dir.path(), false).unwrap();
             let mut mem = MemTable::new();
             d.replay(&mut mem).unwrap();
             assert_eq!(

@@ -259,6 +259,40 @@ fn get_over_stores(c: &mut Criterion, name: &str, config: impl Fn() -> LsmConfig
     });
 }
 
+/// `Lsm::compact` over four runs of 25,000 entries (about 4 MiB in all),
+/// with and without secure deletion: the cost of zeroing the replaced runs.
+fn bench_compact(c: &mut Criterion) {
+    for (name, secure) in [("compact_4_runs", false), ("compact_4_runs_secure", true)] {
+        c.bench_function(name, |b| {
+            b.iter_batched(
+                || {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let db = Lsm::open_with(
+                        dir.path(),
+                        LsmConfig::new()
+                            .memtable_capacity(1 << 30)
+                            .compaction_trigger(usize::MAX)
+                            .secure_delete(secure),
+                    )
+                    .expect("open");
+                    for run in 0..4u32 {
+                        for i in 0..25_000u32 {
+                            db.put(key(i * 4 + run), [run as u8; 32]).expect("put");
+                        }
+                        db.flush().expect("flush");
+                    }
+                    (dir, db)
+                },
+                |(dir, db)| {
+                    db.compact().expect("compact");
+                    (dir, db)
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+}
+
 criterion_group!(
     benches,
     bench_put,
@@ -270,6 +304,7 @@ criterion_group!(
     bench_get_cached_index,
     bench_scan,
     bench_negative_lookup_many_runs,
-    bench_flush
+    bench_flush,
+    bench_compact
 );
 criterion_main!(benches);

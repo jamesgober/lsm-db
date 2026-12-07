@@ -191,6 +191,8 @@ mod record;
 mod scan;
 #[cfg(feature = "std")]
 mod sstable;
+#[cfg(feature = "std")]
+mod wipe;
 
 #[cfg(feature = "std")]
 pub use crate::batch::Batch;

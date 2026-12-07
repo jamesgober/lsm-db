@@ -211,6 +211,9 @@ pub(crate) struct SsTable {
     /// Unique id for this run, used as the high half of its block-cache keys.
     run_id: u64,
     obsolete: AtomicBool,
+    /// Where the files go when obsolete, to be wiped: set when the store
+    /// deletes securely.
+    graveyard: Option<Arc<crate::wipe::Graveyard>>,
     /// The heap `index` holds, estimated once at open: see [`index_heap`]
     /// (for a paged index, its top level).
     index_heap: usize,
@@ -310,6 +313,7 @@ impl SsTable {
             cache: None,
             run_id: NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed),
             obsolete: AtomicBool::new(false),
+            graveyard: None,
         })
     }
 
@@ -340,6 +344,12 @@ impl SsTable {
     #[inline]
     pub(crate) fn attach_cache(&mut self, cache: Arc<BlockCache>) {
         self.cache = Some(cache);
+    }
+
+    /// Hand the run's files to `graveyard` when it becomes obsolete, to be
+    /// wiped rather than unlinked.
+    pub(crate) fn attach_graveyard(&mut self, graveyard: Option<Arc<crate::wipe::Graveyard>>) {
+        self.graveyard = graveyard;
     }
 
     /// Whether `filter` answers "maybe" for the last key of every block this
@@ -650,7 +660,13 @@ impl Drop for SsTable {
             // orphan. The handle is still open here (`file` drops after this
             // runs); the removal works on Windows because the standard library
             // opens files with delete sharing. The bloom sidecar is removed
-            // alongside the run it describes.
+            // alongside the run it describes. A store that deletes securely
+            // queues both to be wiped off this (perhaps a reader's) thread.
+            if let Some(graveyard) = &self.graveyard {
+                graveyard.bury(self.path.clone());
+                graveyard.bury(bloom::sidecar_path(&self.path));
+                return;
+            }
             let _ = std::fs::remove_file(&self.path);
             let _ = std::fs::remove_file(bloom::sidecar_path(&self.path));
         }
