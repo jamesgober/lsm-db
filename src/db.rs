@@ -62,6 +62,9 @@ struct CompactionState {
     pending: bool,
     /// A compaction is currently running.
     running: bool,
+    /// A replaced run was queued to be wiped since the compactor last
+    /// looked (secure deletion).
+    wipe: bool,
     /// The engine is shutting down; the compactor should exit.
     shutdown: bool,
     /// Bumped after every completed compaction attempt, so waiters can observe
@@ -407,6 +410,17 @@ impl Lsm {
             #[cfg(test)]
             inject_panic: AtomicBool::new(false),
         });
+
+        // A replaced run the last read lets go of is wiped by the compactor
+        // straight away, not at the next flush, compaction, or close.
+        if let Some(graveyard) = &engine.graveyard {
+            let weak = Arc::downgrade(&engine);
+            graveyard.set_waker(move || {
+                if let Some(engine) = weak.upgrade() {
+                    engine.request_wipe();
+                }
+            });
+        }
 
         // Checkpoint recovered writes: persist them as a run and empty the log,
         // so recovery only ever replays the writes since the most recent flush.
@@ -791,9 +805,12 @@ impl Lsm {
     /// merges what is left. Writes made meanwhile stay in newer runs.
     ///
     /// With [`LsmConfig::secure_delete`] the replaced runs are wiped before
-    /// this returns, except one a read still holds, which is wiped once it
-    /// is released (by the compactor, or at the next flush, compaction, or
-    /// close). Since 1.12.
+    /// this returns, except one a read still holds, which the compactor
+    /// wipes as soon as the last such read lets go of it. Replaced runs the
+    /// compactor is wiping when this is called are waited for. Since 1.12;
+    /// before 1.12.1 this could return while the compactor was still wiping
+    /// runs, and a run a read let go of was wiped only at the next flush,
+    /// compaction, or close.
     ///
     /// Cost: one compaction of the whole store: it reads every run and
     /// writes the live data once (twice, counting the zeros, with secure
@@ -1004,7 +1021,7 @@ impl Lsm {
             .compaction
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        while state.pending || state.running {
+        while state.pending || state.wipe || state.running {
             state = self
                 .engine
                 .cond
@@ -1442,6 +1459,13 @@ impl Engine {
         Ok(())
     }
 
+    /// Ask the background compactor to wipe the queued runs.
+    fn request_wipe(&self) {
+        let mut state = self.compaction.lock().unwrap_or_else(|p| p.into_inner());
+        state.wipe = true;
+        self.cond.notify_all();
+    }
+
     /// Ask the background compactor to run.
     fn signal_compaction(&self) {
         let mut state = self.compaction.lock().unwrap_or_else(|p| p.into_inner());
@@ -1497,15 +1521,17 @@ impl Drop for Cleanup {
 /// The background compaction loop: wait for work, compact, repeat until shutdown.
 fn compactor_loop(engine: &Engine) {
     loop {
+        let compact;
         {
             let mut state = engine.compaction.lock().unwrap_or_else(|p| p.into_inner());
-            while !state.pending && !state.shutdown {
+            while !state.pending && !state.wipe && !state.shutdown {
                 state = engine.cond.wait(state).unwrap_or_else(|p| p.into_inner());
             }
             if state.shutdown {
                 return;
             }
-            state.pending = false;
+            compact = std::mem::take(&mut state.pending);
+            state.wipe = false;
             state.running = true;
         }
 
@@ -1513,9 +1539,11 @@ fn compactor_loop(engine: &Engine) {
         // ends this attempt, not the thread: it is reported like an error
         // and the next trigger tries again.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ran = engine.compact_once()?;
-            // What a read still held is wiped at the next flush, compaction,
-            // or close.
+            if compact {
+                let _ran = engine.compact_once()?;
+            }
+            // What a read still holds is queued when it lets go, which wakes
+            // this loop again.
             engine.wipe_replaced()
         }))
         .unwrap_or_else(|_| {
@@ -1773,14 +1801,18 @@ mod tests {
         db.put(b"a", b"new").unwrap();
         db.flush().unwrap();
         let links = link_runs(&dir, &root.path().join("links"));
-        // A read in flight keeps the older run open.
+        // A read in flight keeps the older run, and its file, open across
+        // the merge.
         let held = db.engine.read_guard().runs.last().cloned().unwrap();
         db.compact().unwrap();
+        db.wait_for_idle();
         let graveyard = db.engine.graveyard.as_ref().unwrap();
-        assert!(holds(&dir, SECRET), "still held");
+        assert_eq!(graveyard.len(), 0, "nothing queued while the read holds it");
+        assert!(holds(&dir, SECRET), "the read still sees its bytes");
+        // Letting go queues the run and wakes the compactor: it is wiped
+        // with no flush, compaction, or close after it.
         drop(held);
-        assert_eq!(graveyard.len(), 2, "the run and its sidecar wait");
-        db.flush().unwrap();
+        db.wait_for_idle();
         assert_eq!(graveyard.len(), 0);
         assert!(!holds(&dir, SECRET));
         assert!(

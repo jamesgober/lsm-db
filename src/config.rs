@@ -377,9 +377,8 @@ impl LsmConfig {
     /// the output of a flush or compaction that failed, the orphans an open
     /// reclaims, and, with the `durability` feature, the write-ahead log
     /// emptied after each flush. A replaced run is wiped once the last read
-    /// using it has finished, off that read's thread: by the compactor, or
-    /// at the next [`flush`](crate::Lsm::flush),
-    /// [`compact`](crate::Lsm::compact), or close. A deleted or overwritten
+    /// using it has finished, off that read's thread: the read's release
+    /// wakes the compactor, which wipes it then. A deleted or overwritten
     /// value leaves the disk when a compaction merges the run that held it
     /// ([`Lsm::compact`](crate::Lsm::compact) does so on demand).
     ///
