@@ -1,0 +1,21 @@
+# The published lsm-db 1.12.1 against this checkout, for the format promises
+# of value separation (1.13):
+# - a store that does not opt in is byte-identical to what 1.12 writes;
+# - 1.12 refuses a store that does, at open, without reading or changing it;
+# - after 1.12's rebuild_manifest over such a store, this build opens it with
+#   nothing lost and its manifest at version 2 again.
+# Run with `cargo test --manifest-path compat/Cargo.toml`. A standalone crate
+# (its own `[workspace]`), so the main package's builds never pull it in.
+[package]
+name = "lsm-db-compat"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+old = { package = "lsm-db", version = "=1.12.1", features = ["bloom", "durability"] }
+new = { package = "lsm-db", path = "..", features = ["bloom", "durability"] }
+tempfile = "3"
+
+[workspace]

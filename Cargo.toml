@@ -9,7 +9,7 @@
 #╚═══════════════════════════════╝
 [package]
 name    = "lsm-db"
-version = "1.12.1"
+version = "1.13.0"
 
 # Minimum Supported Rust Version (MSRV)
 rust-version = "1.85"
@@ -167,6 +167,10 @@ harness = false
 
 [[bench]]
 name    = "write_buffer"
+harness = false
+
+[[bench]]
+name    = "value_separation"
 harness = false
 
 

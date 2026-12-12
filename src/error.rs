@@ -74,6 +74,22 @@ pub enum Error {
         /// A short, human-readable reason the input was rejected.
         reason: &'static str,
     },
+
+    /// The store was written in a later version of the on-disk format than
+    /// this build reads (since 1.13).
+    ///
+    /// Nothing is wrong with the data: upgrade `lsm-db` to open it. Returned
+    /// at open, before anything in the directory is read or changed. Builds
+    /// from 1.0 to 1.12 have no such error; they report a store that
+    /// separates values as [`Corruption`](Error::Corruption) with the reason
+    /// "manifest header missing or unrecognised", and the fix is the same: an
+    /// upgrade, not a restore.
+    NewerFormat {
+        /// The file whose format is newer, for example `"manifest"`.
+        what: &'static str,
+        /// The format version it records.
+        version: u64,
+    },
 }
 
 impl Error {
@@ -109,6 +125,12 @@ impl fmt::Display for Error {
             Error::InvalidInput { reason } => {
                 write!(f, "invalid input: {reason}")
             }
+            Error::NewerFormat { what, version } => {
+                write!(
+                    f,
+                    "the {what} is format version {version}, newer than this build of lsm-db                      reads; upgrade lsm-db to open the store"
+                )
+            }
         }
     }
 }
@@ -118,7 +140,9 @@ impl core::error::Error for Error {
         match self {
             #[cfg(feature = "std")]
             Error::Io { source, .. } => Some(source),
-            Error::Corruption { .. } | Error::InvalidInput { .. } => None,
+            Error::Corruption { .. } | Error::InvalidInput { .. } | Error::NewerFormat { .. } => {
+                None
+            }
         }
     }
 }
@@ -147,6 +171,7 @@ impl ForgeError for Error {
             Error::Io { .. } => "Io",
             Error::Corruption { .. } => "Corruption",
             Error::InvalidInput { .. } => "InvalidInput",
+            Error::NewerFormat { .. } => "NewerFormat",
         }
     }
 
@@ -158,7 +183,8 @@ impl ForgeError for Error {
     /// damaged. I/O errors are left non-fatal for the caller to judge — a
     /// transient `Interrupted` or a recoverable `WouldBlock` may be retried.
     /// Invalid input is not fatal either: nothing was written, and corrected
-    /// input succeeds.
+    /// input succeeds. Nor is a newer format: the data is intact, and a newer
+    /// build opens it.
     fn is_fatal(&self) -> bool {
         matches!(self, Error::Corruption { .. })
     }
@@ -210,6 +236,18 @@ mod tests {
             err.to_string(),
             "invalid input: key longer than MAX_KEY_LEN (1 GiB)"
         );
+    }
+
+    #[test]
+    fn test_newer_format_is_not_fatal_and_says_to_upgrade() {
+        let err = Error::NewerFormat {
+            what: "manifest",
+            version: 3,
+        };
+        assert_eq!(err.kind(), "NewerFormat");
+        assert!(!err.is_fatal());
+        assert!(std::error::Error::source(&err).is_none());
+        assert!(err.to_string().contains("upgrade lsm-db"));
     }
 
     #[test]

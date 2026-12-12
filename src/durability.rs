@@ -38,10 +38,10 @@ mod disabled {
     use std::path::Path;
 
     use super::WAL_FILE;
+    use crate::batch::Op;
     use crate::error::{Error, Result};
     use crate::format::Entry;
     use crate::memtable::MemTable;
-    use crate::record::Record;
 
     /// No-op durability used when the `durability` feature is disabled.
     #[derive(Debug)]
@@ -75,7 +75,7 @@ mod disabled {
         }
 
         #[inline]
-        pub(crate) fn log_batch(&mut self, _ops: &[(Vec<u8>, Record)]) -> Result<()> {
+        pub(crate) fn log_batch(&mut self, _ops: &[(Vec<u8>, Op)]) -> Result<()> {
             Ok(())
         }
 
@@ -99,10 +99,10 @@ mod enabled {
     use wal_db::{OpenPolicy, Wal, WalConfig, WalError};
 
     use super::WAL_FILE;
+    use crate::batch::Op;
     use crate::error::{Error, Result};
     use crate::format::{Entry, MAX_KEY_LEN, MAX_VALUE_LEN};
     use crate::memtable::MemTable;
-    use crate::record::Record;
 
     /// Framing of a single write in a log record: the operation count, the
     /// key length, the tag, and the value length.
@@ -174,7 +174,7 @@ mod enabled {
         ///
         /// [`Error::InvalidInput`] when the batch's record would pass the
         /// log's record limit; nothing is logged.
-        pub(crate) fn log_batch(&mut self, ops: &[(Vec<u8>, Record)]) -> Result<()> {
+        pub(crate) fn log_batch(&mut self, ops: &[(Vec<u8>, Op)]) -> Result<()> {
             check_record_len(encoded_len(
                 ops.iter().map(|(k, r)| (k.as_slice(), r.as_entry())),
             ))?;
@@ -283,7 +283,7 @@ mod enabled {
     }
 
     /// Decode one log record into its operations, bounds-checking every field.
-    fn decode(bytes: &[u8]) -> Result<Vec<(Vec<u8>, Record)>> {
+    fn decode(bytes: &[u8]) -> Result<Vec<(Vec<u8>, Op)>> {
         let mut pos = 0usize;
         let count = read_u32(bytes, &mut pos)?;
         let mut ops = Vec::with_capacity(count.min(1024) as usize);
@@ -299,14 +299,14 @@ mod enabled {
                 return Err(Error::corruption("log value length exceeds maximum"));
             }
             let record = match tag {
-                TAG_VALUE => Record::Value(read_bytes(bytes, &mut pos, value_len as usize)?),
+                TAG_VALUE => Op::Put(read_bytes(bytes, &mut pos, value_len as usize)?),
                 TAG_TOMBSTONE => {
                     if value_len != 0 {
                         return Err(Error::corruption(
                             "log tombstone with non-zero value length",
                         ));
                     }
-                    Record::Tombstone
+                    Op::Delete
                 }
                 _ => return Err(Error::corruption("unknown log record tag")),
             };
@@ -366,13 +366,14 @@ mod enabled {
     #[allow(clippy::unwrap_used, clippy::expect_used)]
     mod tests {
         use super::*;
+        use crate::record::Record;
 
         #[test]
         fn test_encode_decode_roundtrip() {
             let ops = vec![
-                (b"a".to_vec(), Record::Value(b"1".to_vec())),
-                (b"b".to_vec(), Record::Tombstone),
-                (b"c".to_vec(), Record::Value(Vec::new())),
+                (b"a".to_vec(), Op::Put(b"1".to_vec())),
+                (b"b".to_vec(), Op::Delete),
+                (b"c".to_vec(), Op::Put(Vec::new())),
             ];
             let bytes = encode(ops.iter().map(|(k, r)| (k.as_slice(), r.as_entry())));
             assert_eq!(decode(&bytes).unwrap(), ops);
@@ -400,8 +401,8 @@ mod enabled {
                 d.log_one(b"a", Entry::Value(b"2")).unwrap();
                 d.log_one(b"b", Entry::Tombstone).unwrap();
                 d.log_batch(&[
-                    (b"c".to_vec(), Record::Value(b"3".to_vec())),
-                    (b"d".to_vec(), Record::Value(b"4".to_vec())),
+                    (b"c".to_vec(), Op::Put(b"3".to_vec())),
+                    (b"d".to_vec(), Op::Put(b"4".to_vec())),
                 ])
                 .unwrap();
             }
@@ -513,8 +514,8 @@ mod enabled {
             ));
             assert!(u32::try_from(MAX_RECORD).is_ok());
             let ops = [
-                (b"a".to_vec(), Record::Value(b"12345".to_vec())),
-                (b"bc".to_vec(), Record::Tombstone),
+                (b"a".to_vec(), Op::Put(b"12345".to_vec())),
+                (b"bc".to_vec(), Op::Delete),
             ];
             let len = encoded_len(ops.iter().map(|(k, r)| (k.as_slice(), r.as_entry())));
             assert_eq!(

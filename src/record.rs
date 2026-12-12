@@ -4,49 +4,60 @@
 //! [`Record`]: either live data, or a *tombstone* that records a deletion. When
 //! several sources disagree, the newest source's record wins; a tombstone there
 //! hides any older value, and only the oldest level may drop tombstones during
-//! compaction.
+//! compaction. In a store that separates values (since 1.13) a run may hold a
+//! [`Record::Pointer`] instead of a large value: where the value lies in a
+//! value file.
 
-/// What a key maps to in one source (the memtable or one run).
-///
-/// A `Value` is live data. A `Tombstone` records that the key was deleted and
-/// must shadow any older value for the same key until the oldest level resolves
-/// it away.
+use crate::format::{Entry, Stored, ValuePtr};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Record {
-    /// The key maps to this value.
     Value(Vec<u8>),
-    /// The key has been deleted; mask any older value.
+    /// A value kept in a value file.
+    Pointer(ValuePtr),
     Tombstone,
 }
 
 impl Record {
-    /// The number of value bytes this record holds (zero for a tombstone).
+    /// The bytes the record holds in memory, for the block cache's charge.
     #[inline]
     pub(crate) fn value_len(&self) -> usize {
         match self {
             Record::Value(v) => v.len(),
+            Record::Pointer(_) => crate::format::POINTER_LEN,
             Record::Tombstone => 0,
         }
     }
-}
 
-impl Record {
-    /// The record as a borrowed format [`Entry`](crate::format::Entry).
+    /// The record as a run stores it.
+    #[cfg(test)]
     #[inline]
-    pub(crate) fn as_entry(&self) -> crate::format::Entry<'_> {
+    pub(crate) fn as_stored(&self) -> Stored<'_> {
         match self {
-            Record::Value(v) => crate::format::Entry::Value(v),
-            Record::Tombstone => crate::format::Entry::Tombstone,
+            Record::Value(v) => Stored::Value(v),
+            Record::Pointer(p) => Stored::Pointer(*p),
+            Record::Tombstone => Stored::Tombstone,
         }
     }
 }
 
-impl From<crate::format::Entry<'_>> for Record {
+impl From<Entry<'_>> for Record {
     #[inline]
-    fn from(entry: crate::format::Entry<'_>) -> Self {
+    fn from(entry: Entry<'_>) -> Self {
         match entry {
-            crate::format::Entry::Value(v) => Record::Value(v.to_vec()),
-            crate::format::Entry::Tombstone => Record::Tombstone,
+            Entry::Value(v) => Record::Value(v.to_vec()),
+            Entry::Tombstone => Record::Tombstone,
+        }
+    }
+}
+
+impl From<Stored<'_>> for Record {
+    #[inline]
+    fn from(entry: Stored<'_>) -> Self {
+        match entry {
+            Stored::Value(v) => Record::Value(v.to_vec()),
+            Stored::Pointer(p) => Record::Pointer(p),
+            Stored::Tombstone => Record::Tombstone,
         }
     }
 }

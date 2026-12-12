@@ -18,6 +18,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.13.0] - 2026-12-12
+
+Value separation: a store can keep its large values in value files that compaction does not rewrite. Opt-in per store. A store that does not opt in is written byte for byte as 1.12 writes it.
+
+### Added
+
+- `LsmConfig::value_separation(min_bytes)` and `value_separation_bytes`. A flush writes each value of at least `min_bytes` to a value file (`val-<seq>.vlog`) and puts a 20-byte pointer in the run; compaction moves the pointer and leaves the value alone. Before this, every compaction rewrote every value, so a large value was written to disk over and over: a 267 KiB value saved through nex-db cost 42 to 66 MB of writes. Each value file is synced before the run that points into it, and each record holds its key and a CRC32C, both checked on every read. Reading a separated value costs one more read. Measured (`benches/value_separation.rs`, three repeats each way in one process, Windows): with large values most of the data and a flush after each save, a 267 KiB save cost 5.77 MiB of disk writes with values in runs and 0.86 MiB separated at 8 KiB, 6.7 times less; with small values a quarter of the data, 1.9 times less, since compaction still rewrites them. Large reads were faster (21 to 35 µs median against 41 to 49), the extra read included. The cost: one more sync per flush that separates a value, and the update phase took about 1.4 times longer. Details in `docs/PERFORMANCE.md`.
+- `LsmConfig::value_file_rewrite(percent)` and `DEFAULT_VALUE_FILE_REWRITE` (50). Each compaction counts the bytes each value file still has pointed to. A file nothing points to is removed; a file whose garbage reaches the bound is rewritten by the next compaction. At 50, value files take at most twice their live bytes, and a rewrite writes at most one byte per byte it frees.
+- `Lsm::value_space()` and `ValueSpace`: the number of value files, their bytes, and the bytes the runs point to.
+- `Error::NewerFormat { what, version }`, for a store written in a later format than the build reads. Open refuses it before reading past the manifest's first line and changes nothing.
+
+### Changed
+
+- `Lsm::compact` in a store that separates values finishes the value-file rewrites it finds before it returns. With `secure_delete` it rewrites every value file that holds a deleted or overwritten value, and wipes the old files, so the value is in no file afterwards.
+- `Lsm::rebuild_manifest` names the value files it finds too, and leaves a manifest of a newer format alone.
+- `Lsm::open` takes back value files sitting beside a version 1 manifest. That is what a 1.12 `rebuild_manifest` leaves behind over a store that has opted in; the open checks the files and writes version 2 again.
+
+### Upgrading
+
+Opting in is one way. The first open with `value_separation` writes the manifest as version 2 and the store stays version 2, whatever later opens configure.
+
+**lsm-db 1.12 and older cannot open a store that has opted in, and they report it as corruption.** The error is `Corruption { reason: "manifest header missing or unrecognised" }`. The store is not damaged and those builds change nothing in it. The fix is to upgrade to 1.13 or later, not to restore a backup. Turn value separation on only once every build that may open the store is 1.13 or later.
+
+---
+
 ## [1.12.1] - 2026-12-07
 
 Two fixes to secure deletion. No API or format change.
@@ -718,7 +743,8 @@ Initial scaffold and repository bootstrap. No lsm-db logic yet &mdash; this rele
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.12.1...HEAD
+[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.13.0...HEAD
+[1.13.0]: https://github.com/jamesgober/lsm-db/compare/v1.12.1...v1.13.0
 [1.12.1]: https://github.com/jamesgober/lsm-db/compare/v1.12.0...v1.12.1
 [1.12.0]: https://github.com/jamesgober/lsm-db/compare/v1.11.0...v1.12.0
 [1.11.0]: https://github.com/jamesgober/lsm-db/compare/v1.10.0...v1.11.0

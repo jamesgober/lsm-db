@@ -3,8 +3,12 @@
 #   cargo +nightly fuzz run recover
 #   cargo +nightly fuzz run sidecar
 #   cargo +nightly fuzz run write_buffer
+#   cargo +nightly fuzz run value_file
+#   cargo +nightly fuzz run manifest
+#   cargo +nightly fuzz run pointers
 # This is a standalone crate (its own `[workspace]`) so the main package's
-# `cargo build`/`clippy`/`test` never pull it in. CI does not build it.
+# `cargo build`/`clippy`/`test` never pull it in. CI runs every target for a
+# bounded time on Linux (the `fuzz` job).
 [package]
 name = "lsm-db-fuzz"
 version = "0.0.0"
@@ -38,6 +42,27 @@ bench = false
 [[bin]]
 name = "write_buffer"
 path = "fuzz_targets/write_buffer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "value_file"
+path = "fuzz_targets/value_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pointers"
+path = "fuzz_targets/pointers.rs"
 test = false
 doc = false
 bench = false

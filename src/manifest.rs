@@ -27,6 +27,21 @@
 //! a parent reference, or any other name makes the manifest corrupt, so a
 //! manifest can never make the engine open or delete a file outside its
 //! directory.
+//!
+//! ## Version 2 (since 1.13)
+//!
+//! A store that separates values writes `LSMDB-MANIFEST v2`. The run lines
+//! are as in version 1; after them, one line per live value file:
+//!
+//! ```text
+//! val-<seq>.vlog <size> <live>
+//! ```
+//!
+//! `size` is the bytes of the file's records and `live` the bytes of the
+//! records runs still point to (at most `size`), both in base 10. Builds
+//! before 1.13 refuse the header, so they never open a store whose runs
+//! point into value files. A header with a higher version is
+//! [`Error::NewerFormat`].
 
 use std::fs;
 use std::path::Path;
@@ -39,14 +54,32 @@ pub(crate) const MANIFEST: &str = "MANIFEST";
 const MANIFEST_TMP: &str = "MANIFEST.tmp";
 /// First line identifying the manifest and its version.
 const HEADER: &str = "LSMDB-MANIFEST v1";
+const HEADER_V2: &str = "LSMDB-MANIFEST v2";
+/// What every header starts with, whatever its version.
+const HEADER_PREFIX: &str = "LSMDB-MANIFEST v";
+/// The highest manifest version this build reads.
+pub(crate) const VERSION: u64 = 2;
+
+/// A live value file as the manifest records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ValueMeta {
+    pub(crate) seq: u64,
+    /// The bytes of its records.
+    pub(crate) size: u64,
+    /// The bytes of the records runs still point to.
+    pub(crate) live: u64,
+}
 
 /// The live run list and sequence counter, as recorded on disk.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Manifest {
-    /// The next run sequence number to allocate.
+    /// The next sequence number to allocate.
     pub(crate) next_seq: u64,
     /// Live run filenames, newest first.
     pub(crate) runs: Vec<String>,
+    /// The live value files: `Some` in a version 2 manifest (a store that
+    /// separates values), `None` in version 1.
+    pub(crate) values: Option<Vec<ValueMeta>>,
 }
 
 impl Manifest {
@@ -68,11 +101,33 @@ impl Manifest {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(Error::io("read manifest", e)),
         };
+        Self::parse(&text).map(Some)
+    }
+
+    /// Parse a manifest's text.
+    pub(crate) fn parse(text: &str) -> Result<Manifest> {
         let mut lines = text.lines();
-        match lines.next() {
-            Some(HEADER) => {}
-            _ => return Err(Error::corruption("manifest header missing or unrecognised")),
-        }
+        let v2 = match lines.next() {
+            Some(HEADER) => false,
+            Some(HEADER_V2) => true,
+            Some(line) => {
+                // A later version of the format: the store is not damaged,
+                // this build is too old for it.
+                let newer = line
+                    .strip_prefix(HEADER_PREFIX)
+                    .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|&v| v > VERSION);
+                return Err(match newer {
+                    Some(version) => Error::NewerFormat {
+                        what: "manifest",
+                        version,
+                    },
+                    None => Error::corruption("manifest header missing or unrecognised"),
+                });
+            }
+            None => return Err(Error::corruption("manifest header missing or unrecognised")),
+        };
         let next_seq = match lines.next() {
             Some(line) => line
                 .strip_prefix("next_seq=")
@@ -81,7 +136,19 @@ impl Manifest {
             None => return Err(Error::corruption("manifest truncated")),
         };
         let mut runs = Vec::new();
+        let mut values: Vec<ValueMeta> = Vec::new();
         for line in lines.filter(|l| !l.is_empty()) {
+            if v2 {
+                if let Some((name, sizes)) = line.split_once(' ') {
+                    values.push(parse_value_line(name, sizes)?);
+                    continue;
+                }
+                if !values.is_empty() {
+                    return Err(Error::corruption(
+                        "manifest names a run after its value files",
+                    ));
+                }
+            }
             // Only the names the engine writes: no path separators, no
             // parent references, nothing outside the directory.
             if !is_run_name(line) {
@@ -89,12 +156,28 @@ impl Manifest {
             }
             runs.push(line.to_owned());
         }
-        Ok(Some(Manifest { next_seq, runs }))
+        if v2 {
+            let mut seqs: Vec<u64> = values.iter().map(|v| v.seq).collect();
+            seqs.sort_unstable();
+            if seqs.windows(2).any(|w| w[0] == w[1]) {
+                return Err(Error::corruption("manifest names a value file twice"));
+            }
+        }
+        Ok(Manifest {
+            next_seq,
+            runs,
+            values: v2.then_some(values),
+        })
     }
 
     /// Atomically write the manifest to `dir`, then sync the directory.
-    pub(crate) fn store(dir: &Path, next_seq: u64, runs: &[String]) -> Result<()> {
-        Self::install(dir, next_seq, runs)?;
+    pub(crate) fn store(
+        dir: &Path,
+        next_seq: u64,
+        runs: &[String],
+        values: Option<&[ValueMeta]>,
+    ) -> Result<()> {
+        Self::install(dir, next_seq, runs, values)?;
         // The rename is durable only once the directory is.
         crate::fault::sync_dir(dir)
     }
@@ -108,19 +191,15 @@ impl Manifest {
     ///
     /// [`Error::Io`] when the manifest could not be installed. The old one
     /// is then still in place.
-    pub(crate) fn install(dir: &Path, next_seq: u64, runs: &[String]) -> Result<()> {
+    pub(crate) fn install(
+        dir: &Path,
+        next_seq: u64,
+        runs: &[String],
+        values: Option<&[ValueMeta]>,
+    ) -> Result<()> {
         use std::io::Write;
 
-        let mut body = String::with_capacity(64 + runs.len() * 24);
-        body.push_str(HEADER);
-        body.push('\n');
-        body.push_str("next_seq=");
-        body.push_str(&next_seq.to_string());
-        body.push('\n');
-        for run in runs {
-            body.push_str(run);
-            body.push('\n');
-        }
+        let body = Self::render(next_seq, runs, values);
 
         let tmp = dir.join(MANIFEST_TMP);
         let final_path = dir.join(MANIFEST);
@@ -140,6 +219,52 @@ impl Manifest {
         }
         Ok(())
     }
+
+    /// A manifest's text: version 1 without value files, version 2 with
+    /// (even an empty list).
+    pub(crate) fn render(next_seq: u64, runs: &[String], values: Option<&[ValueMeta]>) -> String {
+        let mut body = String::with_capacity(64 + runs.len() * 24);
+        body.push_str(if values.is_some() { HEADER_V2 } else { HEADER });
+        body.push('\n');
+        body.push_str("next_seq=");
+        body.push_str(&next_seq.to_string());
+        body.push('\n');
+        for run in runs {
+            body.push_str(run);
+            body.push('\n');
+        }
+        for value in values.unwrap_or_default() {
+            body.push_str(&crate::vlog::file_name(value.seq));
+            body.push(' ');
+            body.push_str(&value.size.to_string());
+            body.push(' ');
+            body.push_str(&value.live.to_string());
+            body.push('\n');
+        }
+        body
+    }
+}
+
+/// Parse a version 2 value line, `val-<seq>.vlog <size> <live>`.
+fn parse_value_line(name: &str, sizes: &str) -> Result<ValueMeta> {
+    let seq = crate::vlog::seq_of(name)
+        .ok_or_else(|| Error::corruption("manifest names a file that is not a value file"))?;
+    let (size, live) = sizes
+        .split_once(' ')
+        .and_then(|(size, live)| Some((decimal(size)?, decimal(live)?)))
+        .ok_or_else(|| Error::corruption("manifest value file line malformed"))?;
+    if live > size {
+        return Err(Error::corruption(
+            "manifest counts more live bytes than a value file holds",
+        ));
+    }
+    Ok(ValueMeta { seq, size, live })
+}
+
+/// A base-10 `u64` of digits only, as the engine writes it.
+fn decimal(text: &str) -> Option<u64> {
+    let n = text.parse::<u64>().ok()?;
+    (n.to_string() == text).then_some(n)
 }
 
 /// The filename for the run with sequence number `seq`.
@@ -210,11 +335,94 @@ next_seq=2
     fn test_store_then_load() {
         let dir = tempfile::tempdir().unwrap();
         let runs = vec![run_filename(5), run_filename(3), run_filename(1)];
-        Manifest::store(dir.path(), 6, &runs).unwrap();
+        Manifest::store(dir.path(), 6, &runs, None).unwrap();
 
         let loaded = Manifest::load(dir.path()).unwrap().unwrap();
         assert_eq!(loaded.next_seq, 6);
         assert_eq!(loaded.runs, runs);
+    }
+
+    #[test]
+    fn test_version_1_is_written_without_value_files() {
+        let runs = vec![run_filename(2)];
+        let text = Manifest::render(3, &runs, None);
+        assert_eq!(text, "LSMDB-MANIFEST v1\nnext_seq=3\nrun-0000000002.sst\n");
+        let m = Manifest::parse(&text).unwrap();
+        assert_eq!((m.next_seq, m.runs, m.values), (3, runs, None));
+    }
+
+    #[test]
+    fn test_version_2_roundtrips() {
+        let runs = vec![run_filename(9), run_filename(4)];
+        let values = vec![
+            ValueMeta {
+                seq: 4,
+                size: 1000,
+                live: 400,
+            },
+            ValueMeta {
+                seq: 9,
+                size: 7,
+                live: 7,
+            },
+        ];
+        let text = Manifest::render(10, &runs, Some(&values));
+        assert_eq!(
+            text,
+            "LSMDB-MANIFEST v2\nnext_seq=10\nrun-0000000009.sst\nrun-0000000004.sst\n\
+             val-0000000004.vlog 1000 400\nval-0000000009.vlog 7 7\n"
+        );
+        let m = Manifest::parse(&text).unwrap();
+        assert_eq!((m.runs, m.values), (runs.clone(), Some(values)));
+        // An empty list is still version 2.
+        let m = Manifest::parse(&Manifest::render(1, &runs, Some(&[]))).unwrap();
+        assert_eq!(m.values, Some(Vec::new()));
+    }
+
+    #[test]
+    fn test_a_newer_version_is_newer_format() {
+        for (header, newer) in [
+            ("LSMDB-MANIFEST v3", Some(3)),
+            ("LSMDB-MANIFEST v12", Some(12)),
+            ("LSMDB-MANIFEST v0", None),
+            ("LSMDB-MANIFEST v", None),
+            ("LSMDB-MANIFEST v+3", None),
+            ("LSMDB-MANIFEST v99999999999999999999999", None),
+            ("LSMDB-MANIFEST", None),
+        ] {
+            let got = Manifest::parse(&format!("{header}\nnext_seq=1\n"));
+            match newer {
+                Some(v) => assert!(
+                    matches!(got, Err(Error::NewerFormat { what: "manifest", version }) if version == v),
+                    "{header}: {got:?}"
+                ),
+                None => assert!(matches!(got, Err(Error::Corruption { .. })), "{header}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_bad_value_lines_are_corruption() {
+        for body in [
+            // A value line in version 1.
+            "LSMDB-MANIFEST v1\nnext_seq=1\nval-0000000001.vlog 1 1\n",
+            // More live than size, bad numbers, bad names, duplicates.
+            "LSMDB-MANIFEST v2\nnext_seq=1\nval-0000000001.vlog 1 2\n",
+            "LSMDB-MANIFEST v2\nnext_seq=1\nval-0000000001.vlog 01 1\n",
+            "LSMDB-MANIFEST v2\nnext_seq=1\nval-0000000001.vlog +1 1\n",
+            "LSMDB-MANIFEST v2\nnext_seq=1\nval-0000000001.vlog 1\n",
+            "LSMDB-MANIFEST v2\nnext_seq=1\nval-0000000001.vlog 1 1 1\n",
+            "LSMDB-MANIFEST v2\nnext_seq=1\n../val-0000000001.vlog 1 1\n",
+            "LSMDB-MANIFEST v2\nnext_seq=1\nrun-0000000001.sst 1 1\n",
+            "LSMDB-MANIFEST v2\nnext_seq=1\nval-0000000001.vlog 1 1\nval-0000000001.vlog 2 2\n",
+            // A run after the value files.
+            "LSMDB-MANIFEST v2\nnext_seq=1\nval-0000000001.vlog 1 1\nrun-0000000001.sst\n",
+        ] {
+            assert!(
+                matches!(Manifest::parse(body), Err(Error::Corruption { .. })),
+                "{body}"
+            );
+        }
     }
 
     #[test]
@@ -226,7 +434,7 @@ next_seq=2
     #[test]
     fn test_load_empty_run_list() {
         let dir = tempfile::tempdir().unwrap();
-        Manifest::store(dir.path(), 1, &[]).unwrap();
+        Manifest::store(dir.path(), 1, &[], None).unwrap();
         let loaded = Manifest::load(dir.path()).unwrap().unwrap();
         assert_eq!(loaded.next_seq, 1);
         assert!(loaded.runs.is_empty());

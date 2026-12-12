@@ -4,6 +4,10 @@
 # `rustfmt.toml` pins `newline_style = "Unix"`.
 * text=auto eol=lf
 
+# Golden stores are compared byte for byte, the manifest included: never
+# convert them.
+/tests/data/** binary
+
 # Keep development-only paths out of `git archive` source tarballs.
 /.dev             export-ignore
 /.github          export-ignore

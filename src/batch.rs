@@ -16,6 +16,17 @@ pub(crate) enum Op {
     Delete,
 }
 
+impl Op {
+    /// The operation as the memtable and the write-ahead log take it.
+    #[inline]
+    pub(crate) fn as_entry(&self) -> crate::format::Entry<'_> {
+        match self {
+            Op::Put(value) => crate::format::Entry::Value(value),
+            Op::Delete => crate::format::Entry::Tombstone,
+        }
+    }
+}
+
 /// An ordered group of writes applied together.
 ///
 /// Operations are recorded in call order and replayed in that order when the

@@ -192,6 +192,8 @@ mod scan;
 #[cfg(feature = "std")]
 mod sstable;
 #[cfg(feature = "std")]
+mod vlog;
+#[cfg(feature = "std")]
 mod wipe;
 
 #[cfg(feature = "std")]
@@ -199,13 +201,13 @@ pub use crate::batch::Batch;
 #[cfg(feature = "std")]
 pub use crate::config::{
     BlockCache, DEFAULT_BLOCK_CACHE_CAPACITY, DEFAULT_COMPACTION_TRIGGER,
-    DEFAULT_MEMTABLE_CAPACITY, LsmConfig,
+    DEFAULT_MEMTABLE_CAPACITY, DEFAULT_VALUE_FILE_REWRITE, LsmConfig,
 };
 #[cfg(feature = "std")]
 pub use crate::db::Lsm;
 pub use crate::error::{Error, Result};
 #[cfg(feature = "std")]
-pub use crate::memory::MemoryUsage;
+pub use crate::memory::{MemoryUsage, ValueSpace};
 #[cfg(feature = "std")]
 pub use crate::scan::Scan;
 

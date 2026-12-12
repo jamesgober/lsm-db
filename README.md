@@ -32,7 +32,7 @@
         <strong>MSRV is 1.85+</strong> (Rust 2024 edition). Durable writes via wal-db. Background compaction. Bloom-filtered reads.
     </p>
     <blockquote>
-        <strong>Status: 1.12 &mdash; stable.</strong> The public API is frozen until 2.0, and the on-disk run format is frozen for the 1.x series (since <code>0.3.0</code>; see <a href="./docs/SSTABLE_FORMAT.md"><code>docs/SSTABLE_FORMAT.md</code></a>). Crash-safe writes (<code>durability</code>) and bloom-filtered reads (<code>bloom</code>) ship as opt-in features, and the run format builds without <code>std</code>. See <a href="./CHANGELOG.md"><code>CHANGELOG.md</code></a> for detail.
+        <strong>Status: 1.13 &mdash; stable.</strong> The public API is frozen until 2.0, and the on-disk run format is frozen for the 1.x series (since <code>0.3.0</code>; see <a href="./docs/SSTABLE_FORMAT.md"><code>docs/SSTABLE_FORMAT.md</code></a>). Crash-safe writes (<code>durability</code>) and bloom-filtered reads (<code>bloom</code>) ship as opt-in features, and the run format builds without <code>std</code>. See <a href="./CHANGELOG.md"><code>CHANGELOG.md</code></a> for detail.
     </blockquote>
 </div>
 
@@ -48,6 +48,7 @@
 - **Crash recovery** &mdash; a manifest records the live runs; a crash mid-flush or mid-compaction recovers to a consistent state, and a lost manifest can be rebuilt from the runs (`Lsm::rebuild_manifest`)
 - **One handle per directory** &mdash; a `LOCK` file is held while the store is open, so a second open, in the same process or another, is refused
 - **Tombstone deletes** &mdash; deletes mask older values and resolve away during compaction
+- **Value separation** &mdash; opt-in per store (since 1.13): large values go to value files at the flush and compaction moves only pointers to them, so a large value is written once instead of at every compaction (see [Value separation](#value-separation))
 - **Range scans** &mdash; merge the buffer and every run into one sorted stream
 - **Grouped writes** &mdash; apply a batch atomically with respect to concurrent readers
 - **Crash-safe writes** &mdash; under the `durability` feature, every write hits a `wal-db` log before acknowledgment and is replayed on open (no acknowledged write lost across a crash)
@@ -63,10 +64,10 @@
 
 ```toml
 [dependencies]
-lsm-db = "1.12"
+lsm-db = "1.13"
 
 # Crash-safe writes (write-ahead log) and/or bloom-filtered point reads:
-lsm-db = { version = "1.12", features = ["durability", "bloom"] }
+lsm-db = { version = "1.13", features = ["durability", "bloom"] }
 ```
 
 ### `no_std`
@@ -74,7 +75,7 @@ lsm-db = { version = "1.12", features = ["durability", "bloom"] }
 The engine needs a filesystem, so it stays behind the default `std` feature. With `default-features = false` the crate builds on bare-metal targets and provides the run format as an in-memory codec: `format::RunWriter` and `format::RunReader` with the `alloc` feature, and `format::crc32c` and the error type without it. A run built on a device reads on a host and the other way round.
 
 ```toml
-lsm-db = { version = "1.12", default-features = false, features = ["alloc"] }
+lsm-db = { version = "1.13", default-features = false, features = ["alloc"] }
 ```
 
 CRC32C is computed identically in every build. Without `std` it uses the SSE4.2 or ARMv8 CRC instructions when the target enables them at compile time (`-C target-feature=+sse4.2` / `+crc`) and a slicing-by-8 table otherwise. See [`docs/API.md`](./docs/API.md#no_std).
@@ -124,11 +125,25 @@ Tuning lives behind [`LsmConfig`](./docs/API.md#lsmconfig); grouped writes behin
 
 ## Status
 
-This is <code>v1.12.1</code>. The **public API is frozen until 2.0** and the on-disk format is **frozen for the 1.x series**; 1.1 added real <code>no_std</code> support through the <code>format</code> run codec, and 1.2 brings no third-party crate into a default build; 1.3 makes a range scan cost its range; 1.4 locks the directory, checks the run footer, refuses a damaged log or a lost manifest instead of losing data, and reports failed compactions; 1.5 adds <code>scan_limit</code>, a scan whose cost follows the number of pairs it returns; 1.6 searches a block read for a point lookup where it lies; 1.7 reports what the engine holds in memory (<code>Lsm::memory</code>); 1.8 copies the write buffer's keys and values into large chunks instead of two allocations per record; 1.9 reads the first block a scan needs from each run through the block cache; 1.10 lets several engines share one block cache (<code>BlockCache</code>) and changes the write buffer's capacity at run time; 1.11 can hold the runs' block indexes in the block cache in partitions (<code>LsmConfig::cache_index</code>), so the cache's capacity bounds them; 1.12 can overwrite every file it removes with zeros before unlinking it (<code>LsmConfig::secure_delete</code>) and merges every run on demand (<code>Lsm::compact</code>). The engine is soak-tested single- and multi-threaded: multiple on-disk runs, background compaction, crash recovery, crash-safe writes (<code>durability</code>), bloom-filtered point reads (<code>bloom</code>), and a block cache, behind the Tier-1 API (<code>open</code>/<code>put</code>/<code>get</code>/<code>delete</code>/<code>scan</code>). Corrupted and hostile run files, logs, manifests, and sidecars are checked by the adversarial tests; the threat model is a file damaged on disk or written by someone else, and it assumes the directory itself is writable only by its owner. See <a href="./docs/API.md"><code>docs/API.md</code></a> and <a href="./docs/PERFORMANCE.md"><code>docs/PERFORMANCE.md</code></a>.
+This is <code>v1.13.0</code>. The **public API is frozen until 2.0** and the on-disk format is **frozen for the 1.x series**; 1.1 added real <code>no_std</code> support through the <code>format</code> run codec, and 1.2 brings no third-party crate into a default build; 1.3 makes a range scan cost its range; 1.4 locks the directory, checks the run footer, refuses a damaged log or a lost manifest instead of losing data, and reports failed compactions; 1.5 adds <code>scan_limit</code>, a scan whose cost follows the number of pairs it returns; 1.6 searches a block read for a point lookup where it lies; 1.7 reports what the engine holds in memory (<code>Lsm::memory</code>); 1.8 copies the write buffer's keys and values into large chunks instead of two allocations per record; 1.9 reads the first block a scan needs from each run through the block cache; 1.10 lets several engines share one block cache (<code>BlockCache</code>) and changes the write buffer's capacity at run time; 1.11 can hold the runs' block indexes in the block cache in partitions (<code>LsmConfig::cache_index</code>), so the cache's capacity bounds them; 1.12 can overwrite every file it removes with zeros before unlinking it (<code>LsmConfig::secure_delete</code>) and merges every run on demand (<code>Lsm::compact</code>); 1.13 can keep large values in value files that compaction does not rewrite (<code>LsmConfig::value_separation</code>), opt-in per store. The engine is soak-tested single- and multi-threaded: multiple on-disk runs, background compaction, crash recovery, crash-safe writes (<code>durability</code>), bloom-filtered point reads (<code>bloom</code>), and a block cache, behind the Tier-1 API (<code>open</code>/<code>put</code>/<code>get</code>/<code>delete</code>/<code>scan</code>). Corrupted and hostile run files, logs, manifests, and sidecars are checked by the adversarial tests; the threat model is a file damaged on disk or written by someone else, and it assumes the directory itself is writable only by its owner. See <a href="./docs/API.md"><code>docs/API.md</code></a> and <a href="./docs/PERFORMANCE.md"><code>docs/PERFORMANCE.md</code></a>.
 
 ### Compaction
 
-Compaction merges **every** live run into one, each time the run count reaches the trigger (4 by default). There are no levels and no size tiers yet. With a memtable of M bytes and a trigger of T runs, each compaction rewrites the whole store, so for S bytes of data the bytes written per byte stored grow with S, at about S / (2(T - 1)M): about 40 for 1 GiB at the defaults and about 400 for 10 GiB (an estimate from the policy, not a measurement). A compaction also needs free space equal to the store's size. A size-tiered policy, and later a leveled one, are planned. Raising `memtable_capacity` and `compaction_trigger` lowers the cost, at the price of more memory and more runs for a read to visit.
+Compaction merges **every** live run into one, each time the run count reaches the trigger (4 by default). There are no levels and no size tiers yet. With a memtable of M bytes and a trigger of T runs, each compaction rewrites the whole store, so for S bytes of data the bytes written per byte stored grow with S, at about S / (2(T - 1)M): about 40 for 1 GiB at the defaults and about 400 for 10 GiB (an estimate from the policy, not a measurement). A compaction also needs free space equal to the store's size. A size-tiered policy, and later a leveled one, are planned. Raising `memtable_capacity` and `compaction_trigger` lowers the cost, at the price of more memory and more runs for a read to visit. Value separation (below) takes large values out of that cost.
+
+### Value separation
+
+Since 1.13, `LsmConfig::value_separation(min_bytes)` keeps each value of at least `min_bytes` in a value file, with a 20-byte pointer in the run. A compaction moves the pointer and leaves the value where it is, so a large value is written once at its flush instead of at every compaction. A value file is rewritten once half its bytes are garbage (`value_file_rewrite` sets the share), so separated values take at most about twice their live size on disk. Reading a separated value costs one more read. Measured figures are in [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#value-separation).
+
+```rust
+use lsm_db::{Lsm, LsmConfig};
+
+let db = Lsm::open_with(dir, LsmConfig::new().value_separation(8 * 1024))?;
+```
+
+Opting in is one way: the store's manifest becomes version 2 and stays so. A store that does not opt in is written byte for byte as 1.12 writes it.
+
+**If an older build refuses your store:** lsm-db 1.12 and older report a store that has opted in as `Error::Corruption` with the reason "manifest header missing or unrecognised". The store is not damaged, and those builds change nothing in it. The fix is to upgrade lsm-db to 1.13 or later, not to restore a backup. From 1.13 on, a store of a later format than the build reads is reported as `Error::NewerFormat`.
 
 <hr>
 <br>

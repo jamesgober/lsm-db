@@ -48,7 +48,7 @@ use crate::cache::{BlockCache, BlockKey, DecodedBlock, IndexPart};
 use crate::crc::crc32c;
 use crate::error::{Error, Result};
 use crate::format::{
-    self, BlockEntries, FOOTER_CHECK_LEN, FOOTER_LEN, Footer, IndexEntries, MAGIC,
+    self, BlockEntries, FOOTER_CHECK_LEN, FOOTER_LEN, Footer, IndexEntries, MAGIC, Stored,
     TARGET_BLOCK_SIZE,
 };
 use crate::record::Record;
@@ -894,16 +894,17 @@ impl SsTableWriter {
     /// [`Error::Corruption`] when `key` is not above the previous key: the
     /// source feeding the writer (a merge of runs) is out of order, and the
     /// run would fail its own checks when read.
-    pub(crate) fn push(&mut self, key: &[u8], entry: format::Entry<'_>) -> Result<()> {
+    pub(crate) fn push<'e>(&mut self, key: &[u8], entry: impl Into<Stored<'e>>) -> Result<()> {
+        let entry = entry.into();
         // The engine's write methods already enforce these limits; checking
         // again here guarantees a run is never written that a reader rejects.
-        format::check_lengths(key, entry)?;
+        format::check_stored(key, entry)?;
         if self.entry_count > 0 && key <= self.block_last_key.as_slice() {
             return Err(Error::corruption(
                 "a run was given keys out of order to write",
             ));
         }
-        format::encode_entry(&mut self.block_buf, key, entry);
+        format::encode_stored(&mut self.block_buf, key, entry);
         self.block_last_key.clear();
         self.block_last_key.extend_from_slice(key);
         self.entry_count += 1;
@@ -1084,7 +1085,7 @@ fn usize_of(len: u64) -> Result<usize> {
 
 /// Positioned read of exactly `buf.len()` bytes at `offset` (Unix `pread`).
 #[cfg(unix)]
-fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.read_exact_at(buf, offset)
 }
@@ -1092,7 +1093,7 @@ fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> 
 /// Positioned read of exactly `buf.len()` bytes at `offset` (Windows
 /// `seek_read`, looped to fill the buffer).
 #[cfg(windows)]
-fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
     let mut read = 0usize;
     while read < buf.len() {
@@ -1113,7 +1114,7 @@ mod tests {
     fn write_run(path: &Path, entries: &[(&[u8], Record)]) {
         let mut w = SsTableWriter::create(path).unwrap();
         for (k, r) in entries {
-            w.push(k, r.as_entry()).unwrap();
+            w.push(k, r.as_stored()).unwrap();
         }
         w.finish().unwrap();
     }
@@ -1449,6 +1450,7 @@ mod tests {
             match r {
                 Record::Value(v) => w.put(k, v).unwrap(),
                 Record::Tombstone => w.delete(k).unwrap(),
+                Record::Pointer(_) => panic!("no pointers in this run"),
             }
         }
         let in_memory = w.finish();
