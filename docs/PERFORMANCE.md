@@ -30,6 +30,7 @@ cargo bench --bench lsm_bench                          # lsm-db hot paths
 cargo bench --bench lsm_bench --features bloom         # with bloom filters
 cargo bench --bench comparison                         # vs sled and redb
 cargo bench --bench crc                                # CRC32C, std build
+cargo bench --bench value_separation                   # value separation A/B
 cargo bench --bench crc --no-default-features --features alloc   # no_std table path
 RUSTFLAGS="-C target-feature=+sse4.2" cargo bench --bench crc --no-default-features --features alloc
 ```
@@ -59,6 +60,121 @@ the figures here measure the costs that grow with a store:
   `scan_limit(range, n)` holds at most `n` pairs and reads only the blocks they
   come from: 10 pairs of a 1,000,000-key store take about 8 µs, against about
   240 ms for `scan` of the whole store (`benches/scan_range.rs`).
+
+---
+
+## Value separation
+
+Since 1.13, `LsmConfig::value_separation(min_bytes)` keeps values of at least
+`min_bytes` in value files, and compaction moves only pointers to them.
+`benches/value_separation.rs` runs the same writes against a store that keeps
+its values in its runs (every build before 1.13) and one that separates values
+of 8 KiB and up (what nex-db sets), alternating in one process, three times
+each:
+
+- 120 large keys of 267 KiB, written once, then 300 overwrites of random large
+  keys, each among 20 writes of random small keys (200 bytes);
+- the update phase ends with `Lsm::compact` in both stores, so the writes of
+  any compaction under way are counted;
+- write amplification is the bytes the process wrote to disk during the update
+  phase (the OS's I/O counters: `GetProcessIoCounters` here, `/proc/self/io`
+  on Linux) over the bytes of the keys and values put; it counts runs, value
+  files, filter sidecars, and manifests;
+- point reads, 2,000 of large values and 2,000 of small ones, from the
+  compacted store;
+- default settings otherwise: 4 MiB write buffer, compaction at 4 runs, 8 MiB
+  block cache, value files rewritten at 50% garbage.
+
+Taken on Windows 11 (x86_64), Rust stable, release profile, 2026-12-12, on a
+machine running other builds at the same time; the range beside each median
+is the lowest and highest of the three repeats.
+
+**1. a flush after each save, 5,000 small keys**
+
+| median of 3 (range) | values in runs | separated at 8 KiB | before / after |
+|---|---|---|---|
+| write amplification | 21.78 x (21.37 to 21.78) | 3.26 x (3.21 to 3.30) | 6.67x |
+| disk MiB per 267 KiB save | 5.77 MiB (5.66 to 5.77) | 0.86 MiB (0.85 to 0.87) | 6.67x |
+| update phase time (with the compaction) | 9.40 s (9.29 to 9.48) | 12.99 s (12.52 to 32.70) | 0.72x |
+| large read p50 | 48.70 us (40.50 to 55.70) | 20.80 us (19.90 to 23.50) | 2.34x |
+| large read p99 | 161.90 us (161.30 to 213.70) | 112.60 us (86.50 to 565.50) | 1.44x |
+| small read p50 | 0.40 us (0.40 to 0.50) | 0.30 us (0.30 to 0.40) | 1.33x |
+| small read p99 | 12.30 us (10.10 to 17.30) | 10.60 us (10.60 to 12.00) | 1.16x |
+| space at the end of the updates | 34.75 MiB (34.22 to 35.01) | 34.24 MiB (34.24 to 34.50) | 1.01x |
+| space after compact | 32.36 MiB (32.36 to 32.36) | 32.37 MiB (32.37 to 32.63) | 1.00x |
+
+live data: 32.3 MiB
+
+**2. a flush after each save, 50,000 small keys**
+
+| median of 3 (range) | values in runs | separated at 8 KiB | before / after |
+|---|---|---|---|
+| write amplification | 20.02 x (17.91 to 20.02) | 10.60 x (10.03 to 11.01) | 1.89x |
+| disk MiB per 267 KiB save | 5.30 MiB (4.74 to 5.30) | 2.81 MiB (2.66 to 2.92) | 1.89x |
+| update phase time (with the compaction) | 9.53 s (9.34 to 13.53) | 12.88 s (10.82 to 18.05) | 0.74x |
+| large read p50 | 40.90 us (38.30 to 80.80) | 23.00 us (18.10 to 23.90) | 1.78x |
+| large read p99 | 101.20 us (96.90 to 748.00) | 66.60 us (65.50 to 260.10) | 1.52x |
+| small read p50 | 5.10 us (5.00 to 6.90) | 5.90 us (4.00 to 7.90) | 0.86x |
+| small read p99 | 22.30 us (21.20 to 34.00) | 33.40 us (19.70 to 46.50) | 0.67x |
+| space at the end of the updates | 46.74 MiB (45.15 to 87.90) | 43.56 MiB (43.56 to 54.50) | 1.07x |
+| space after compact | 41.96 MiB (41.96 to 41.96) | 41.97 MiB (41.97 to 42.23) | 1.00x |
+
+live data: 41.4 MiB
+
+**3. saves buffered, 50,000 small keys**
+
+| median of 3 (range) | values in runs | separated at 8 KiB | before / after |
+|---|---|---|---|
+| write amplification | 3.05 x (3.05 to 3.05) | 2.20 x (2.16 to 2.51) | 1.38x |
+| disk MiB per 267 KiB save | 0.81 MiB (0.81 to 0.81) | 0.58 MiB (0.57 to 0.66) | 1.38x |
+| update phase time (with the compaction) | 1.09 s (1.06 to 1.15) | 1.56 s (1.24 to 2.20) | 0.70x |
+| large read p50 | 44.20 us (42.10 to 46.30) | 35.20 us (29.00 to 35.80) | 1.26x |
+| large read p99 | 142.70 us (101.30 to 170.10) | 92.80 us (85.90 to 103.00) | 1.54x |
+| small read p50 | 4.80 us (4.20 to 5.20) | 5.00 us (4.90 to 5.10) | 0.96x |
+| small read p99 | 24.20 us (19.40 to 29.50) | 26.60 us (22.50 to 27.80) | 0.91x |
+| space at the end of the updates | 78.05 MiB (78.05 to 82.29) | 69.43 MiB (67.45 to 86.11) | 1.12x |
+| space after compact | 41.96 MiB (41.96 to 41.96) | 50.83 MiB (48.22 to 52.14) | 0.83x |
+
+live data: 41.4 MiB
+
+What the numbers show:
+
+- **Large values most of the data (1, nex-db's case).** Each 267 KiB save
+  cost 5.77 MiB of disk writes with the values in the runs and 0.86 MiB
+  separated, 6.7 times less. The 0.86 MiB is the value itself plus the small
+  values and pointers compaction still rewrites, the value files rewritten as
+  they fill with garbage, and manifests. This store holds 32 MiB. With the
+  values in the runs the cost per save grows with the store, which is how
+  nex-db reached 42 to 66 MB per save; a separated value is written once
+  whatever the store's size.
+- **Small values a quarter of the data (2).** 1.9 times less, 5.30 MiB to
+  2.81 MiB per save. The 10 MiB of small values are still rewritten by every
+  compaction.
+- **Saves buffered (3).** 1.4 times less, 3.05x to 2.20x. With few flushes
+  there are few compactions, so there was less to save.
+- **Reads.** Large values read in 21 to 35 µs at the median separated, against
+  41 to 49 µs in a run, though a separated value costs one more read: the run
+  holding the pointers is small, so its blocks stay in the block cache, and
+  the value is one read of its record. Small reads differ by under 1 µs at
+  the median; at p99 the separated store was slower in 2 and 3 (33 against
+  22 µs, 27 against 24 µs), within the spread of the repeats.
+- **Space.** After `compact` the separated store was the same size where every
+  overwrite emptied a whole value file (1 and 2), and 1.2 times larger with
+  buffered saves (3), whose value files hold several values each: a file
+  under the bound (half garbage) is kept as it is. The bound caps it at 2
+  times.
+- **Time.** The update phase took 1.35 to 1.43 times longer separated, in all
+  three scenarios. Two costs are in it, not measured apart: each flush that
+  separates a value syncs one more file (the value file) before its run, and
+  the closing `compact` runs a second merge when the first finds value files
+  past the bound, to rewrite them before it returns.
+
+Every compaction still merges every run, so the small values are rewritten as
+before; separation takes only the large ones out of that. A size-tiered
+compaction policy, still planned, is what lowers the rest.
+
+Reproduce: `cargo bench --bench value_separation` (`LSM_AB_LARGE`,
+`LSM_AB_UPDATES`, and `LSM_AB_REPEATS` set the sizes).
 
 ---
 

@@ -83,6 +83,84 @@ const TAG_VALUE: u8 = 0;
 /// Tag byte for a tombstone.
 #[cfg(feature = "alloc")]
 const TAG_TOMBSTONE: u8 = 1;
+/// Tag byte for a pointer to a value kept in a value file. Only runs of a
+/// store that separates values hold it (since 1.13); readers before 1.13
+/// reject it as an unknown tag, and they never open such a store.
+#[cfg(feature = "alloc")]
+const TAG_POINTER: u8 = 2;
+/// The length of a pointer entry's value: file, offset, and length.
+#[cfg(feature = "alloc")]
+pub(crate) const POINTER_LEN: usize = 8 + 8 + 4;
+
+/// Where a value kept in a value file lies: the file's sequence number and
+/// the offset and length of the value's record in it.
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ValuePtr {
+    pub(crate) file: u64,
+    pub(crate) offset: u64,
+    pub(crate) len: u32,
+}
+
+#[cfg(feature = "alloc")]
+impl ValuePtr {
+    /// The pointer's bytes in a run entry.
+    pub(crate) fn encode(self) -> [u8; POINTER_LEN] {
+        let mut out = [0u8; POINTER_LEN];
+        out[..8].copy_from_slice(&self.file.to_le_bytes());
+        out[8..16].copy_from_slice(&self.offset.to_le_bytes());
+        out[16..].copy_from_slice(&self.len.to_le_bytes());
+        out
+    }
+
+    /// Read a pointer from exactly [`POINTER_LEN`] bytes.
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != POINTER_LEN {
+            return Err(Error::corruption("value pointer of the wrong length"));
+        }
+        Ok(ValuePtr {
+            file: u64::from_le_bytes(arr(&bytes[..8])),
+            offset: u64::from_le_bytes(arr(&bytes[8..16])),
+            len: u32::from_le_bytes(arr(&bytes[16..])),
+        })
+    }
+}
+
+/// An entry as a run of the engine stores it: a value, a tombstone, or a
+/// pointer to a value kept in a value file.
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stored<'a> {
+    Value(&'a [u8]),
+    Tombstone,
+    Pointer(ValuePtr),
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> From<Entry<'a>> for Stored<'a> {
+    #[inline]
+    fn from(entry: Entry<'a>) -> Self {
+        match entry {
+            Entry::Value(v) => Stored::Value(v),
+            Entry::Tombstone => Stored::Tombstone,
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> Stored<'a> {
+    /// The entry, for a reader without the store's value files: a pointer
+    /// is an error, since the value it names is not in the run.
+    fn entry(self) -> Result<Entry<'a>> {
+        match self {
+            Stored::Value(v) => Ok(Entry::Value(v)),
+            Stored::Tombstone => Ok(Entry::Tombstone),
+            Stored::Pointer(_) => Err(Error::corruption(
+                "the run points into a value file; read it through its store",
+            )),
+        }
+    }
+}
 
 /// The longest key a run may hold, in bytes (2³⁰, 1 GiB).
 ///
@@ -175,6 +253,15 @@ pub(crate) fn check_lengths(key: &[u8], entry: Entry<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Reject an entry of the engine's that the format cannot store.
+#[cfg(feature = "std")]
+pub(crate) fn check_stored(key: &[u8], entry: Stored<'_>) -> Result<()> {
+    match entry {
+        Stored::Value(value) => check_lengths(key, Entry::Value(value)),
+        Stored::Tombstone | Stored::Pointer(_) => check_lengths(key, Entry::Tombstone),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Encoding, shared by `RunWriter` and the engine's file writer.
 // ---------------------------------------------------------------------------
@@ -183,17 +270,28 @@ pub(crate) fn check_lengths(key: &[u8], entry: Entry<'_>) -> Result<()> {
 /// [`check_lengths`], so both fit the `u32` prefixes.
 #[cfg(feature = "alloc")]
 pub(crate) fn encode_entry(buf: &mut Vec<u8>, key: &[u8], entry: Entry<'_>) {
+    encode_stored(buf, key, entry.into());
+}
+
+/// Append one data-block entry of the engine's, a pointer included.
+#[cfg(feature = "alloc")]
+pub(crate) fn encode_stored(buf: &mut Vec<u8>, key: &[u8], entry: Stored<'_>) {
     buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
     buf.extend_from_slice(key);
     match entry {
-        Entry::Value(value) => {
+        Stored::Value(value) => {
             buf.push(TAG_VALUE);
             buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
             buf.extend_from_slice(value);
         }
-        Entry::Tombstone => {
+        Stored::Tombstone => {
             buf.push(TAG_TOMBSTONE);
             buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+        Stored::Pointer(ptr) => {
+            buf.push(TAG_POINTER);
+            buf.extend_from_slice(&(POINTER_LEN as u32).to_le_bytes());
+            buf.extend_from_slice(&ptr.encode());
         }
     }
 }
@@ -446,7 +544,7 @@ impl<'a> BlockEntries<'a> {
         }
     }
 
-    fn parse_next(&mut self) -> Result<(&'a [u8], Entry<'a>)> {
+    fn parse_next(&mut self) -> Result<(&'a [u8], Stored<'a>)> {
         let key_len = read_u32(self.bytes, &mut self.pos)?;
         if key_len as usize > MAX_KEY_LEN {
             return Err(Error::corruption("key length exceeds maximum"));
@@ -458,13 +556,18 @@ impl<'a> BlockEntries<'a> {
             return Err(Error::corruption("value length exceeds maximum"));
         }
         let entry = match tag {
-            TAG_VALUE => Entry::Value(read_slice(self.bytes, &mut self.pos, val_len as usize)?),
+            TAG_VALUE => Stored::Value(read_slice(self.bytes, &mut self.pos, val_len as usize)?),
             TAG_TOMBSTONE => {
                 if val_len != 0 {
                     return Err(Error::corruption("tombstone with non-zero value length"));
                 }
-                Entry::Tombstone
+                Stored::Tombstone
             }
+            TAG_POINTER => Stored::Pointer(ValuePtr::decode(read_slice(
+                self.bytes,
+                &mut self.pos,
+                val_len as usize,
+            )?)?),
             _ => return Err(Error::corruption("unknown record tag")),
         };
         if let Some(prev) = self.prev {
@@ -479,7 +582,7 @@ impl<'a> BlockEntries<'a> {
 
 #[cfg(feature = "alloc")]
 impl<'a> Iterator for BlockEntries<'a> {
-    type Item = Result<(&'a [u8], Entry<'a>)>;
+    type Item = Result<(&'a [u8], Stored<'a>)>;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -779,7 +882,7 @@ impl<'a> RunReader<'a> {
             let (k, entry) = item?;
             match k.cmp(key) {
                 core::cmp::Ordering::Less => {}
-                core::cmp::Ordering::Equal => return Ok(Some(entry)),
+                core::cmp::Ordering::Equal => return entry.entry().map(Some),
                 core::cmp::Ordering::Greater => break,
             }
         }
@@ -844,7 +947,11 @@ impl<'a> RunIter<'a, '_> {
         loop {
             if let Some(block) = &mut self.block {
                 match block.next() {
-                    Some(Ok((key, entry))) => {
+                    Some(Ok((key, stored))) => {
+                        let entry = match stored.entry() {
+                            Ok(entry) => entry,
+                            Err(e) => return Some(Err(e)),
+                        };
                         if self.prev.is_some_and(|p| key <= p) {
                             return Some(Err(Error::corruption(
                                 "keys not strictly increasing across blocks",

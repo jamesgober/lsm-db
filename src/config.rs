@@ -31,6 +31,13 @@ pub const DEFAULT_COMPACTION_TRIGGER: usize = 4;
 /// it. Tune with [`LsmConfig::block_cache_capacity`].
 pub const DEFAULT_BLOCK_CACHE_CAPACITY: usize = 8 * 1024 * 1024;
 
+/// Default share of a value file's bytes that no run points to any more, in
+/// percent, at which a compaction rewrites the file's live values (50).
+/// Since 1.13.
+///
+/// See [`LsmConfig::value_file_rewrite`].
+pub const DEFAULT_VALUE_FILE_REWRITE: u8 = 50;
+
 /// Tuning parameters for an [`Lsm`](crate::Lsm) engine.
 ///
 /// Construct with [`LsmConfig::new`] (or [`LsmConfig::default`]) and refine with
@@ -57,6 +64,11 @@ pub struct LsmConfig {
     cache_index: bool,
     /// Removed files are overwritten with zeros before they are unlinked.
     secure_delete: bool,
+    /// Values at least this long go to value files; `None`: values stay in
+    /// the runs.
+    value_separation: Option<usize>,
+    /// The garbage share, in percent, at which a value file is rewritten.
+    value_file_rewrite: u8,
 }
 
 /// A block cache that several engines share.
@@ -386,6 +398,13 @@ impl LsmConfig {
     /// time (as zeros) and syncs them, so it writes about twice as much.
     /// Reads and the write path are unchanged.
     ///
+    /// In a store that separates values ([`value_separation`](Self::value_separation)),
+    /// value files are covered too: a compaction rewrites the live values of a
+    /// file whose garbage reaches the bound and wipes the old file, and
+    /// [`Lsm::compact`](crate::Lsm::compact) rewrites every value file that
+    /// holds a deleted or overwritten value, so none is left on disk when it
+    /// returns.
+    ///
     /// What it cannot reach: a copy-on-write file system, a disk that
     /// remaps blocks (SSD wear levelling), or a snapshot may keep the old
     /// bytes. The manifest is replaced by a rename, and names runs only.
@@ -419,6 +438,95 @@ impl LsmConfig {
     pub const fn secure_delete_enabled(&self) -> bool {
         self.secure_delete
     }
+
+    /// Keep each value of at least `min_bytes` in a value file, with a
+    /// pointer to it in the run, instead of in the run itself (off by
+    /// default). Since 1.13. A `min_bytes` of 0 is taken as 1.
+    ///
+    /// Compaction rewrites runs, and a value stored in a run is rewritten
+    /// with it each time, so a large value can be written to disk many times
+    /// over. A separated value is written once at the flush (or the first
+    /// compaction, for a large value already in a run), and compaction moves
+    /// only its 20-byte pointer. Reading a separated value costs one more
+    /// read: the record in the value file, whose checksum and key are
+    /// checked.
+    ///
+    /// A value file is rewritten by the next compaction once the share of
+    /// its bytes no run points to any more reaches the
+    /// [`value_file_rewrite`](Self::value_file_rewrite) bound (half, by
+    /// default), so separated values take at most about twice their live
+    /// size on disk.
+    ///
+    /// **Opting in is one way.** The store's manifest becomes version 2 at
+    /// the open that turns this on, and stays so. A later open without the
+    /// setting reads every separated value and keeps rewriting value files
+    /// as they fill with garbage; new values just stay in the runs. Builds
+    /// before 1.13 refuse the store at open, before reading any run: they
+    /// report it as [`Error::Corruption`](crate::Error::Corruption) with the
+    /// reason "manifest header missing or unrecognised". The fix for that
+    /// error is to upgrade, not to restore a backup.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use lsm_db::{Lsm, LsmConfig};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let db = Lsm::open_with(dir.path(), LsmConfig::new().value_separation(8 * 1024))?;
+    /// db.put(b"big", vec![7u8; 64 * 1024])?;
+    /// db.put(b"small", b"stays in the run")?;
+    /// db.flush()?;
+    /// assert_eq!(db.value_space().files(), 1);
+    /// assert_eq!(db.get(b"big")?, Some(vec![7u8; 64 * 1024]));
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[inline]
+    #[must_use]
+    pub const fn value_separation(mut self, min_bytes: usize) -> Self {
+        self.value_separation = Some(if min_bytes == 0 { 1 } else { min_bytes });
+        self
+    }
+
+    /// The [`value_separation`](Self::value_separation) threshold, or `None`
+    /// when values stay in the runs. Since 1.13.
+    #[inline]
+    #[must_use]
+    pub const fn value_separation_bytes(&self) -> Option<usize> {
+        self.value_separation
+    }
+
+    /// The share of a value file's bytes, in percent, that may be garbage
+    /// (records no run points to any more) before a compaction rewrites its
+    /// live values to a new file; default [`DEFAULT_VALUE_FILE_REWRITE`] (50).
+    /// Clamped to 1..=99. Since 1.13.
+    ///
+    /// At bound `p`, value files take at most `100 / (100 - p)` times the
+    /// bytes of the values they hold (twice, at 50), and a rewrite writes at
+    /// most `(100 - p) / p` bytes for each byte it frees (one, at 50). A
+    /// lower bound trades writes for space; a higher one, space for writes.
+    /// Only a store that separates values has value files.
+    #[inline]
+    #[must_use]
+    pub const fn value_file_rewrite(mut self, percent: u8) -> Self {
+        self.value_file_rewrite = if percent < 1 {
+            1
+        } else if percent > 99 {
+            99
+        } else {
+            percent
+        };
+        self
+    }
+
+    /// The [`value_file_rewrite`](Self::value_file_rewrite) bound, in
+    /// percent. Since 1.13.
+    #[inline]
+    #[must_use]
+    pub const fn value_file_rewrite_percent(&self) -> u8 {
+        self.value_file_rewrite
+    }
 }
 
 impl Default for LsmConfig {
@@ -432,6 +540,8 @@ impl Default for LsmConfig {
             shared_cache: None,
             cache_index: false,
             secure_delete: false,
+            value_separation: None,
+            value_file_rewrite: DEFAULT_VALUE_FILE_REWRITE,
         }
     }
 }

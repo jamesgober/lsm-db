@@ -15,12 +15,21 @@
 <br>
 
 > This document specifies the on-disk byte layout of an `lsm-db` **sorted run**
-> (SSTable) and the **manifest**, at format version **1**.
+> (SSTable) and the **manifest**, at format version **1**, and the **value
+> files** and **manifest version 2** of a store that separates values (since
+> 1.13).
 >
 > **Stability.** Format v1 is **frozen for the 1.x series**: a `1.x` release
-> reads any run or manifest written by any other `1.x` release. A format change
-> requires a new version tag in the file and is a major-version event. The key
-> words MUST, MUST NOT, SHOULD, and MAY are used as in RFC 2119.
+> reads any run or manifest written by any other `1.x` release, and a store
+> that does not opt in to value separation is written exactly as 1.12 writes
+> it. Value separation is opt-in per store
+> ([`LsmConfig::value_separation`](https://docs.rs/lsm-db/latest/lsm_db/struct.LsmConfig.html#method.value_separation)):
+> a store that opts in writes manifest version 2, runs that may hold pointer
+> entries, and value files. Releases from 1.0 to 1.12 refuse such a store when
+> they read its manifest's first line, before reading any run, so none of them
+> can misread it. Any other format change requires a new version tag in the
+> file and is a major-version event. The key words MUST, MUST NOT, SHOULD,
+> and MAY are used as in RFC 2119.
 >
 > **Implementations.** The engine reads and writes runs as files.
 > `lsm_db::format::{RunWriter, RunReader}` (since 1.1, available without `std`)
@@ -38,7 +47,9 @@
   - [Footer check](#footer-check)
   - [Reading a run](#reading-a-run)
   - [Integrity](#integrity)
+- [Value files](#value-files)
 - [Manifest](#manifest)
+  - [Version 2](#version-2)
 - [Directory layout & recovery](#directory-layout--recovery)
 
 ---
@@ -106,9 +117,23 @@ Each **entry** is:
 |-------|------|-------------|
 | `key_len` | `u32` | Length of `key` in bytes. MUST be ≤ 2³⁰. |
 | `key` | `[u8; key_len]` | The key. |
-| `tag` | `u8` | `0` = value, `1` = tombstone. Other values are invalid. |
-| `value_len` | `u32` | Length of `value`. MUST be ≤ 2³⁰. MUST be `0` when `tag = 1`. |
-| `value` | `[u8; value_len]` | The value. Absent (zero-length) for a tombstone. |
+| `tag` | `u8` | `0` = value, `1` = tombstone, `2` = value pointer (see below). Other values are invalid. |
+| `value_len` | `u32` | Length of `value`. MUST be ≤ 2³⁰. MUST be `0` when `tag = 1` and `20` when `tag = 2`. |
+| `value` | `[u8; value_len]` | The value. Absent (zero-length) for a tombstone. A pointer for `tag = 2`. |
+
+A **value pointer** (since 1.13) stands for a value kept in a [value
+file](#value-files). Its 20 bytes are:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `file` | `u64` | Sequence number of the value file (`val-<file>.vlog`). |
+| `offset` | `u64` | Offset of the value's record in that file. |
+| `len` | `u32` | Length of the record. |
+
+Pointers MAY appear only in the runs of a store whose manifest is version 2.
+A reader without the store's value files (such as `format::RunReader`) MUST
+treat a pointer as corruption: the value is not in the run. Readers before
+1.13 do, as an unknown tag.
 
 A **tombstone** records a deletion. Tombstones MAY appear in runs produced by a
 flush. A run produced by a full compaction (every live run merged into one) MUST
@@ -207,6 +232,77 @@ write a run can compute them.
 
 ---
 
+## Value files
+
+A store that separates values (since 1.13) keeps each value at or above its
+threshold in a value file, `val-<seq>.vlog`, and a [pointer](#data-blocks) to
+it in the run. `<seq>` is the sequence number of the flush or compaction that
+wrote the file, zero-padded to 10 digits like a run's; the run it wrote has
+the same number.
+
+```text
+┌────────────────────────────────┐  offset 0
+│ Header        (8 bytes)        │  "LSMVAL01"
+├────────────────────────────────┤  offset 8
+│ Record 0                       │
+│ Record 1                       │
+│ …                              │
+├────────────────────────────────┤  data_end
+│ Footer        (28 bytes)       │
+└────────────────────────────────┘  end of file
+```
+
+Each **record** is:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `key_len` | `u32` | Length of `key`. MUST be ≤ 2³⁰. |
+| `value_len` | `u32` | Length of `value`. MUST be ≤ 2³⁰. |
+| `key` | `[u8; key_len]` | The key the value belongs to. |
+| `value` | `[u8; value_len]` | The value. |
+| `crc` | `u32` | CRC32C of the record's bytes before this field. |
+
+The **footer** is the final 28 bytes:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `record_count` | `u64` | Number of records. |
+| `data_end` | `u64` | Offset where the footer starts. MUST equal `file_len − 28` and be ≥ 8. |
+| `footer_crc` | `u32` | CRC32C of `record_count` and `data_end` (16 bytes). |
+| `magic` | `[u8; 8]` | ASCII `"LSMVFT01"`. |
+
+`record_count` MUST be 0 when `data_end` is 8 and otherwise between 1 and
+`(data_end − 8) / 12`. A file's **size**, as the manifest records it, is
+`data_end − 8`: the bytes of its records.
+
+A reader following a pointer MUST check that `offset ≥ 8`, `len ≥ 12`, and
+`offset + len ≤ data_end`; read the `len` bytes at `offset`; check that
+`12 + key_len + value_len = len`, that the record's `crc` matches, and that
+`key` is the key the run holds the pointer under. Any failure is
+corruption. The key check makes a pointer that leads to the wrong record an
+error rather than another key's value.
+
+A pointer to a file the manifest does not name is corruption.
+
+**Writing.** A flush writes the values it separates, in key order, to
+`val-<seq>.vlog.tmp`, `fsync`s it, and renames it to `val-<seq>.vlog` before
+it finishes its run. The directory is synced before the manifest names
+either. A compaction writes a value file the same way for the values it
+moves (see below).
+
+**Garbage and rewriting.** A compaction merges every run, so it carries every
+live pointer, and it counts, for each value file, the bytes of the records
+its output still points to: the file's **live** bytes. A file whose live bytes
+reach zero is dropped from the manifest. A file whose garbage
+(`size − live`) reaches the store's bound (by default half its size) is
+rewritten by the next compaction: its live values move to that compaction's
+value file, with new pointers in its output, and the file is dropped. A
+compaction also moves into its value file any value at or above the threshold
+that it finds in a run. A dropped file is removed once no read holds it
+(with secure deletion, zeroed and synced first).
+
+---
+
 ## Manifest
 
 The manifest names the live runs and the next sequence number. It is a UTF-8,
@@ -229,6 +325,36 @@ next_seq=<u64>
   any other line as corruption (the reference reader does since 1.4).
 - A name MUST NOT appear twice.
 
+### Version 2
+
+A store that separates values (since 1.13) writes a version 2 manifest:
+
+```text
+LSMDB-MANIFEST v2
+next_seq=<u64>
+<run filename>      # newest live run
+…                   # oldest live run
+<value filename> <size> <live>
+…
+```
+
+- Line 1 is exactly `LSMDB-MANIFEST v2`. Line 2 and the run lines are as in
+  version 1.
+- After the runs, one line per live value file: its name, exactly
+  `val-<seq>.vlog`; its size; and its live bytes, each a base-10 `u64` with
+  no sign or leading zero, separated by single spaces. `live` MUST NOT exceed
+  `size`. A name MUST NOT appear twice, and no run line may follow a value
+  line. The reference writer lists value files by ascending `<seq>`.
+- The list MAY be empty: a store that has opted in stays version 2.
+
+A manifest whose first line is `LSMDB-MANIFEST v<n>` with `n` above the
+highest version a reader knows is a **newer format**, not corruption
+(`Error::NewerFormat` since 1.13): the reader MUST refuse to open the store
+and MUST NOT change anything in its directory. Readers from 1.0 to 1.12
+report such a manifest, version 2 included, as corruption with the reason
+"manifest header missing or unrecognised"; the store is not damaged, and the
+fix is a newer build.
+
 Run files are named `run-<seq>.sst`, where `<seq>` is the zero-padded, 10-digit
 decimal sequence number (e.g. `run-0000000042.sst`). The manifest is the sole
 authority on which runs are live and in what order; a run's filename does not by
@@ -246,6 +372,7 @@ A database is a directory containing:
 
 - `MANIFEST` — the live run list (above).
 - `run-<seq>.sst` — sorted runs.
+- `val-<seq>.vlog`: value files (a store that separates values, since 1.13).
 - `run-<seq>.sst.bloom`: a run's bloom filter (`bloom` feature); a hint only.
 - `wal.log`: the write-ahead log (`durability` feature).
 - `LOCK`: held by the open handle (since 1.4). Its content is the owner's
@@ -264,23 +391,40 @@ implementation MUST:
    run files without a manifest are corruption, and any other content refuses
    the open. In both cases nothing is deleted.
 3. Open every run the manifest names, in order. A named run that is missing or
-   fails its integrity checks is corruption.
-4. Delete every `*.tmp` file and every `run-<seq>.sst` **not** named by the
-   manifest — these are orphans from a flush or compaction interrupted before its
-   commit. The committed state is exactly what the manifest names. This step
+   fails its integrity checks is corruption. In a version 2 manifest, open
+   every value file it names and check its header and footer, and that its
+   size is the one recorded; a missing or failing one is corruption.
+   A version 1 manifest with value files beside it (since 1.13) was written
+   over a store that separates values by a release before 1.13 (its
+   `rebuild_manifest` writes version 1): the value files are checked, the
+   manifest is written again as version 2 naming them, each counted wholly
+   live, and the open goes on. This happens before step 4, so the value files
+   are never taken for orphans.
+4. Delete every `*.tmp` file, every `run-<seq>.sst`, and every
+   `val-<seq>.vlog` **not** named by the manifest. These are orphans from a
+   flush or compaction interrupted before its commit, or files a compaction
+   replaced. The committed state is exactly what the manifest names. This step
    runs only after steps 2 and 3 succeeded.
 5. Set the next sequence number to at least one past the highest `<seq>` seen on
-   disk.
+   disk, run or value file.
 
 A lost or damaged manifest can be written again from the runs present
 (`Lsm::rebuild_manifest`): the runs are ordered newest first by `<seq>`, which
 is the recency order, because a flush or compaction takes its sequence number
 when it starts and a compaction merges every run that exists at that moment.
+Since 1.13 the value files present are named too, each counted wholly live,
+in a version 2 manifest; the next compaction counts what is live. A manifest
+of a newer format is never replaced.
 
-Because both the run files and the manifest are installed by atomic rename, a
-crash at any point leaves either the previous committed state or the next one,
-never a torn mixture: a half-written run or manifest is a `*.tmp` file that step
-3 reclaims, and a finished-but-uncommitted run is an orphan that step 3 reclaims.
+Because the run files, value files, and the manifest are installed by atomic
+rename, a crash at any point leaves either the previous committed state or the
+next one, never a torn mixture: a half-written run, value file, or manifest is
+a `*.tmp` file that step 4 reclaims, and a finished-but-uncommitted run or
+value file is an orphan that step 4 reclaims. A value file is synced and
+renamed before the run that points into it, and both are durable before the
+manifest names them, so a committed pointer always has its value. A file a
+compaction replaced is removed only after the manifest that drops it is
+durable.
 
 ---
 

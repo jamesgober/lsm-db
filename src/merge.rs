@@ -49,7 +49,8 @@ impl Source<'_> {
 
 /// An ascending merge over a memtable snapshot and a set of runs.
 ///
-/// Yields `Result<(key, value)>` for each live key, newest source winning and
+/// Yields `Result<(key, record)>` for each live key (a value, or a pointer to
+/// one in a value file), newest source winning and
 /// tombstones resolved away. A block read or checksum failure in any run is
 /// surfaced as an `Err` rather than silently truncating the stream.
 pub(crate) struct Merge<'a> {
@@ -69,7 +70,9 @@ impl<'a> Merge<'a> {
 }
 
 impl Iterator for Merge<'_> {
-    type Item = Result<(Vec<u8>, Vec<u8>)>;
+    /// A live key and its record: a value, or a pointer to one in a value
+    /// file. Never a tombstone.
+    type Item = Result<(Vec<u8>, Record)>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -104,9 +107,9 @@ impl Iterator for Merge<'_> {
             }
 
             match chosen {
-                Some(Record::Value(value)) => return Some(Ok((min, value))),
                 // Tombstone (or the unreachable empty case): key is gone; keep going.
-                _ => continue,
+                Some(Record::Tombstone) | None => continue,
+                Some(record) => return Some(Ok((min, record))),
             }
         }
     }
@@ -122,7 +125,7 @@ mod tests {
     fn make_run(path: &Path, entries: &[(&[u8], Record)]) -> SsTable {
         let mut w = SsTableWriter::create(path).unwrap();
         for (k, r) in entries {
-            w.push(k, r.as_entry()).unwrap();
+            w.push(k, r.as_stored()).unwrap();
         }
         w.finish().unwrap();
         SsTable::open(path).unwrap()
@@ -134,7 +137,12 @@ mod tests {
 
     fn collect(mem: Vec<(Vec<u8>, Record)>, runs: &[&SsTable]) -> Vec<(Vec<u8>, Vec<u8>)> {
         let cursors: Vec<RunCursor> = runs.iter().map(|t| t.cursor()).collect();
-        Merge::new(mem, cursors).map(|r| r.unwrap()).collect()
+        Merge::new(mem, cursors)
+            .map(|r| match r.unwrap() {
+                (k, Record::Value(v)) => (k, v),
+                (_, other) => panic!("not a value: {other:?}"),
+            })
+            .collect()
     }
 
     #[test]

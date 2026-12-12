@@ -52,19 +52,24 @@
     - [`Lsm::scan_prefix`](#lsmscan_prefix)
     - [`Lsm::scan_limit`](#lsmscan_limit)
     - [`Lsm::flush`](#lsmflush)
+    - [`Lsm::compact`](#lsmcompact)
     - [`Lsm::close`](#lsmclose)
     - [`Lsm::rebuild_manifest`](#lsmrebuild_manifest)
     - [`Lsm::take_compaction_error`](#lsmtake_compaction_error)
     - [`Lsm::memory`](#lsmmemory)
     - [`Lsm::set_memtable_capacity`](#lsmset_memtable_capacity)
+    - [`Lsm::value_space`](#lsmvalue_space)
   - [`LsmConfig`](#lsmconfig)
+    - [Value separation](#value-separation)
   - [`BlockCache`](#blockcache)
   - [`DEFAULT_MEMTABLE_CAPACITY`](#default_memtable_capacity)
   - [`DEFAULT_COMPACTION_TRIGGER`](#default_compaction_trigger)
   - [`DEFAULT_BLOCK_CACHE_CAPACITY`](#default_block_cache_capacity)
+  - [`DEFAULT_VALUE_FILE_REWRITE`](#default_value_file_rewrite)
   - [`Batch`](#batch)
   - [`Scan`](#scan)
   - [`MemoryUsage`](#memoryusage)
+  - [`ValueSpace`](#valuespace)
   - [`Error` & `Result`](#error--result)
   - [`prelude`](#prelude)
   - [`format`](#format)
@@ -728,6 +733,34 @@ assert_eq!(db.memory().memtable_entries(), 0); // flushed
 
 ---
 
+#### `Lsm::value_space`
+
+```rust
+pub fn value_space(&self) -> ValueSpace
+```
+
+Since 1.13. The store's value files: how many, the bytes of their records, and
+the bytes the runs point to, as a [`ValueSpace`](#valuespace). All zero for a
+store that keeps its values in its runs. See
+[Value separation](#value-separation).
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use lsm_db::{Lsm, LsmConfig};
+
+let dir = tempfile::tempdir()?;
+let db = Lsm::open_with(dir.path(), LsmConfig::new().value_separation(1024))?;
+db.put(b"a", vec![1u8; 4096])?;
+db.flush()?;
+let space = db.value_space();
+assert_eq!(space.files(), 1);
+assert_eq!(space.bytes(), space.live_bytes());
+# Ok(())
+# }
+```
+
+---
+
 ### `LsmConfig`
 
 ```rust
@@ -753,6 +786,10 @@ Tier-2 tuning parameters, passed to [`Lsm::open_with`](#lsmopen_with). Build wit
 | `.cache_index_enabled(&self) -> bool` | Since 1.11. Whether `.cache_index` is on. |
 | `.secure_delete(on: bool) -> LsmConfig` | Since 1.12. Overwrite every file the store removes with zeros, and sync it, before unlinking it: replaced runs and their sidecars, failed outputs, orphans at open, and the `durability` log after a flush. Off by default. A compaction then writes about twice as much. Consumes and returns `self`. |
 | `.secure_delete_enabled(&self) -> bool` | Since 1.12. Whether `.secure_delete` is on. |
+| `.value_separation(min_bytes: usize) -> LsmConfig` | Since 1.13. Keep each value of at least `min_bytes` in a value file, with a pointer in the run. Off by default; `0` is taken as `1`. Opting in is one way for the store. See [Value separation](#value-separation). Consumes and returns `self`. |
+| `.value_separation_bytes(&self) -> Option<usize>` | Since 1.13. The threshold, or `None` when values stay in the runs. |
+| `.value_file_rewrite(percent: u8) -> LsmConfig` | Since 1.13. The share of a value file's bytes that may be garbage before a compaction rewrites it; default [`DEFAULT_VALUE_FILE_REWRITE`](#default_value_file_rewrite) (50), clamped to 1..=99. Consumes and returns `self`. |
+| `.value_file_rewrite_percent(&self) -> u8` | Since 1.13. The rewrite bound, in percent. |
 
 The capacity counts key and value bytes only, not per-entry bookkeeping, so peak
 resident memory is somewhat higher than the configured number. A capacity of `0`
@@ -826,6 +863,66 @@ assert_eq!(
 );
 ```
 
+#### Value separation
+
+Since 1.13. Every compaction rewrites the runs it merges, and a value kept in a
+run is rewritten with it, so a large value is written to disk many times over
+its life. With `.value_separation(min_bytes)` a flush writes each value of at
+least `min_bytes` to a value file (`val-<seq>.vlog`, synced before the run that
+points into it) and puts a 20-byte pointer in the run instead. A compaction
+moves the pointer and leaves the value where it is. Smaller values stay in the
+runs as before.
+
+- **Reads.** A separated value costs one more read: its record in the value
+  file, whose CRC32C and key are checked. Smaller values read as before.
+- **Garbage.** Each compaction counts, per value file, the bytes its output
+  still points to. A file nothing points to is removed. A file whose garbage
+  reaches the `.value_file_rewrite` bound (half its size by default) is
+  rewritten by the next compaction: its live values move to a new file and the
+  old one is removed. At bound `p` value files take at most `100 / (100 - p)`
+  times their live bytes, and a rewrite writes at most `(100 - p) / p` bytes
+  per byte it frees.
+- **`compact`.** [`Lsm::compact`](#lsmcompact) finishes the rewrites it finds
+  before it returns; with `.secure_delete(true)` it rewrites every value file
+  that holds a deleted or overwritten value, and the old files are zeroed
+  before they are removed.
+- **Crashes.** A value file is durable before the manifest names the run that
+  points into it, and a replaced file is removed only after the manifest that
+  drops it is durable. A crash at any step leaves every acknowledged value and
+  no pointer without its value.
+
+**Opting in is one way.** The first open with the setting writes the manifest
+as version 2, and the store stays version 2 whatever later opens configure. An
+open without the setting still reads every separated value and still rewrites
+value files as they fill with garbage; new large values just stay in the runs.
+A store that never opts in is written exactly as 1.12 writes it.
+
+Builds from 1.0 to 1.12 refuse a store that has opted in when they read its
+manifest's first line, before they read any run, and change nothing. They
+report it as `Error::Corruption` with the reason "manifest header missing or
+unrecognised". **The store is not damaged: the fix is to upgrade lsm-db, not
+to restore a backup.** From 1.13 on, a manifest of a later version than the
+build knows is reported as [`Error::NewerFormat`](#error--result).
+
+If a 1.12 build's `rebuild_manifest` is run over such a store, it writes a
+version 1 manifest naming only the runs. The next 1.13 open finds the value
+files, checks them, and writes version 2 again; no value is lost.
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use lsm_db::{Lsm, LsmConfig};
+
+let dir = tempfile::tempdir()?;
+let db = Lsm::open_with(dir.path(), LsmConfig::new().value_separation(8 * 1024))?;
+db.put(b"big", vec![7u8; 64 * 1024])?; // to a value file at the flush
+db.put(b"small", b"stays in the run")?;
+db.flush()?;
+assert_eq!(db.value_space().files(), 1);
+assert_eq!(db.get(b"big")?, Some(vec![7u8; 64 * 1024]));
+# Ok(())
+# }
+```
+
 ---
 
 ### `DEFAULT_MEMTABLE_CAPACITY`
@@ -852,6 +949,21 @@ The run count that triggers a background compaction by default.
 
 ```rust
 assert_eq!(lsm_db::DEFAULT_COMPACTION_TRIGGER, 4);
+```
+
+---
+
+### `DEFAULT_VALUE_FILE_REWRITE`
+
+```rust
+pub const DEFAULT_VALUE_FILE_REWRITE: u8 = 50; // percent
+```
+
+Since 1.13. The share of a value file's bytes that may be garbage before a
+compaction rewrites it, by default. See [Value separation](#value-separation).
+
+```rust
+assert_eq!(lsm_db::DEFAULT_VALUE_FILE_REWRITE, 50);
 ```
 
 ---
@@ -1032,6 +1144,25 @@ record frame per writing thread, so it has no figure.
 
 ---
 
+### `ValueSpace`
+
+```rust
+#[non_exhaustive]
+pub struct ValueSpace { /* private fields */ }
+```
+
+Since 1.13. The value files of a store that separates values, from
+[`Lsm::value_space`](#lsmvalue_space). `Copy`, compared by value, and `Default`
+(all zero). All zero for a store that keeps its values in its runs.
+
+| Method | What it reports |
+|---|---|
+| `files()` | The live value files. |
+| `bytes()` | The bytes of their records. |
+| `live_bytes()` | The bytes of the records the runs point to, as the last compaction counted them. The rest, `bytes() - live_bytes()`, is garbage a later compaction rewrites away. A value overwritten or deleted since the last compaction still counts as live until the next one. |
+
+---
+
 ### `Error` & `Result`
 
 ```rust
@@ -1043,6 +1174,7 @@ pub enum Error {
     Io { context: &'static str, source: std::io::Error },
     Corruption { reason: &'static str },
     InvalidInput { reason: &'static str },
+    NewerFormat { what: &'static str, version: u64 },
 }
 ```
 
@@ -1054,11 +1186,12 @@ so a `match` over it must include a wildcard arm.
 | `Io` | An underlying I/O operation failed. `context` names what was attempted; the original `io::Error` is the [`source`](https://doc.rust-lang.org/std/error/trait.Error.html#method.source). Only with `std`. | Inspect the OS error kind (disk full, permission denied) via the source. May be retryable. |
 | `Corruption` | An on-disk file is not intact: a run (bad magic, implausible length, truncation, checksum mismatch, blocks out of order), the manifest, or (with `durability`) the write-ahead log before its last record. | Not retryable; the bytes on disk are damaged. Nothing was deleted. |
 | `InvalidInput` | The caller passed something the format cannot store: a key or value over 1 GiB, keys out of order in a [`RunWriter`](#runwriter), or a batch whose log record would pass 2 GiB (with `durability`). Nothing was written. Also a directory that `open` will not use (see [`Lsm::open`](#lsmopen)). *(since 1.1)* | Fix the input and retry. |
+| `NewerFormat` | A file of the store (`what`, such as `"manifest"`) is of a later format `version` than this build reads. Nothing past the file's version line was read, and nothing was changed. *(since 1.13)* Builds from 1.0 to 1.12 report such a store as `Corruption` with the reason "manifest header missing or unrecognised". | Upgrade lsm-db. Do not restore a backup: the store is not damaged. |
 
 `Error` implements `core::error::Error` (the same trait as `std::error::Error`)
 and `Display`. With `std` it also implements
 [`error_forge::ForgeError`](https://docs.rs/error-forge) — `kind()` returns
-`"Io"` / `"Corruption"` / `"InvalidInput"`, `caption()` returns
+`"Io"` / `"Corruption"` / `"InvalidInput"` / `"NewerFormat"`, `caption()` returns
 `"lsm storage engine error"`, and `is_fatal()` is `true` only for `Corruption`
 — and a bare `std::io::Error` converts into `Error::Io` via `From`, for `?`
 ergonomics.

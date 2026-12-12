@@ -5,6 +5,9 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
+  # Runs the value-separation A/B benchmark (the `value-separation-ab` job)
+  # besides everything else.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -113,3 +116,57 @@ jobs:
         run: cargo audit
       - name: Deny
         run: cargo deny check
+
+  compat:
+    name: Compatibility with 1.12.1
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compat
+      # The published 1.12.1 against this checkout: byte-identical stores
+      # without value separation, 1.12 refusing a store with it, and 1.12's
+      # rebuild_manifest followed by an open here.
+      - name: Compat tests
+        run: cargo test --manifest-path compat/Cargo.toml
+
+  fuzz:
+    name: Fuzz (${{ matrix.target }}, 2 min)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [recover, sidecar, write_buffer, value_file, manifest, pointers]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Fuzz
+        run: cargo fuzz run ${{ matrix.target }} --target x86_64-unknown-linux-gnu -- -max_total_time=120 -rss_limit_mb=2048
+        env:
+          RUSTFLAGS: ""
+      - name: Keep the failing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+
+  value-separation-ab:
+    name: Value separation A/B (3 repeats)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Benchmark
+        run: cargo bench --bench value_separation

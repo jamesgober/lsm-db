@@ -151,3 +151,39 @@ impl MemoryUsage {
             + self.compaction_bytes
     }
 }
+
+/// The value files of a store that separates values, from
+/// [`Lsm::value_space`](crate::Lsm::value_space). Since 1.13.
+///
+/// All zero for a store that keeps its values in its runs.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ValueSpace {
+    pub(crate) files: usize,
+    pub(crate) bytes: u64,
+    pub(crate) live_bytes: u64,
+}
+
+impl ValueSpace {
+    /// The live value files.
+    #[must_use]
+    pub const fn files(&self) -> usize {
+        self.files
+    }
+
+    /// The bytes of their records.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The bytes of the records the runs point to, as the last compaction
+    /// counted them. The rest, `bytes - live_bytes`, is garbage a later
+    /// compaction rewrites away; a record whose key was overwritten or
+    /// deleted since the last compaction still counts as live until the
+    /// next one.
+    #[must_use]
+    pub const fn live_bytes(&self) -> u64 {
+        self.live_bytes
+    }
+}

@@ -21,7 +21,7 @@
 //! compaction is reference counted: its file is deleted only when the last reader
 //! still holding it has finished (see [`SsTable`]'s `Drop`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
@@ -35,15 +35,104 @@ use crate::cache::BlockCache;
 use crate::config::LsmConfig;
 use crate::durability::Durability;
 use crate::error::{Error, Result};
-use crate::format;
+use crate::format::{self, Stored, ValuePtr};
 use crate::lock::{DirLock, LOCK_FILE};
-use crate::manifest::{self, Manifest};
-use crate::memory::MemoryUsage;
+use crate::manifest::{self, Manifest, ValueMeta};
+use crate::memory::{MemoryUsage, ValueSpace};
 use crate::memtable::MemTable;
 use crate::merge::Merge;
 use crate::record::Record;
 use crate::scan::Scan;
 use crate::sstable::{SsTable, SsTableWriter};
+use crate::vlog::{self, ValueFile, ValueWriter};
+
+/// A live value file, and the bytes of its records that runs point to as
+/// the last compaction counted them.
+#[derive(Debug, Clone)]
+struct LiveValues {
+    file: Arc<ValueFile>,
+    live: u64,
+}
+
+/// The live value files by sequence number. Replaced whole when it changes,
+/// so a read that takes it with the runs holds every file they point into
+/// until it returns.
+type ValueSet = BTreeMap<u64, LiveValues>;
+
+/// Read the value `ptr` points to for `key`.
+fn resolve(values: &ValueSet, ptr: ValuePtr, key: &[u8]) -> Result<Vec<u8>> {
+    match values.get(&ptr.file) {
+        Some(live) => live.file.read(ptr, key),
+        None => Err(Error::corruption(
+            "a run points into a value file the manifest does not name",
+        )),
+    }
+}
+
+/// The value files in `dir`, by sequence number.
+fn value_files_in(dir: &Path) -> Result<Vec<u64>> {
+    let mut seqs = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| Error::io("scan database directory", e))? {
+        let entry = entry.map_err(|e| Error::io("read directory entry", e))?;
+        if let Some(seq) = vlog::seq_of(&entry.file_name().to_string_lossy()) {
+            seqs.push(seq);
+        }
+    }
+    seqs.sort_unstable();
+    Ok(seqs)
+}
+
+/// Open the value files `metas` names in `dir`, checking each against the
+/// size the manifest records.
+fn open_values(
+    dir: &Path,
+    metas: &[ValueMeta],
+    graveyard: Option<&Arc<crate::wipe::Graveyard>>,
+) -> Result<ValueSet> {
+    let mut values = ValueSet::new();
+    for meta in metas {
+        let path = dir.join(vlog::file_name(meta.seq));
+        let mut file = match ValueFile::open(&path) {
+            Ok(file) => file,
+            Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::corruption(
+                    "manifest references a missing value file",
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        if file.size() != meta.size {
+            return Err(Error::corruption(
+                "a value file's size differs from the manifest",
+            ));
+        }
+        file.attach_graveyard(graveyard.cloned());
+        let _ = values.insert(
+            meta.seq,
+            LiveValues {
+                file: Arc::new(file),
+                live: meta.live,
+            },
+        );
+    }
+    Ok(values)
+}
+
+/// The manifest entries of the value files `metas` names, each counted as
+/// wholly live: what a store takes back when its manifest no longer records
+/// them. The next compaction counts what is live.
+fn adopt_values(dir: &Path, seqs: &[u64]) -> Result<Vec<ValueMeta>> {
+    seqs.iter()
+        .map(|&seq| {
+            let size = ValueFile::open(&dir.join(vlog::file_name(seq)))?.size();
+            Ok(ValueMeta {
+                seq,
+                size,
+                live: size,
+            })
+        })
+        .collect()
+}
 
 /// Mutable engine state guarded by one lock.
 #[derive(Debug)]
@@ -51,6 +140,8 @@ struct Inner {
     memtable: MemTable,
     /// Live runs, newest first.
     runs: Vec<Arc<SsTable>>,
+    /// Live value files (a store that separates values).
+    values: Arc<ValueSet>,
     /// Write-ahead log (a no-op unless the `durability` feature is enabled).
     durability: Durability,
 }
@@ -108,6 +199,9 @@ struct Engine {
     graveyard: Option<Arc<crate::wipe::Graveyard>>,
     /// Held by [`Lsm::compact`], so two calls merge one after the other.
     manual: Mutex<()>,
+    /// The store keeps value files: its manifest is version 2. Set at the
+    /// open that turns value separation on, and kept from then on.
+    separated: bool,
     /// Make the next compaction of this engine panic. Test-only.
     #[cfg(test)]
     inject_panic: AtomicBool,
@@ -177,7 +271,7 @@ fn check_new_store(dir: &Path) -> Result<()> {
         let entry = entry.map_err(|e| Error::io("read directory entry", e))?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if manifest::seq_of(&name).is_some() {
+        if manifest::seq_of(&name).is_some() || vlog::seq_of(&name).is_some() {
             return Err(Error::corruption(
                 "MANIFEST is missing but run files exist; restore it from a backup or rebuild it \
                  with Lsm::rebuild_manifest",
@@ -218,10 +312,13 @@ impl Lsm {
     ///   has the directory open; [`Error::Io`] when the directory or a file
     ///   in it cannot be read or written.
     /// - [`Error::Corruption`] when the manifest is malformed, names a run
-    ///   that is missing or fails its checks, or is missing while run files
-    ///   exist (see [`rebuild_manifest`](Lsm::rebuild_manifest)), and, with
-    ///   `durability`, when the write-ahead log is damaged before its last
-    ///   record.
+    ///   or value file that is missing or fails its checks, or is missing
+    ///   while run files exist (see [`rebuild_manifest`](Lsm::rebuild_manifest)),
+    ///   and, with `durability`, when the write-ahead log is damaged before
+    ///   its last record.
+    /// - [`Error::NewerFormat`] when the manifest is of a later format version
+    ///   than this build reads (since 1.13). Nothing in the directory is
+    ///   read past the manifest's first line, or changed.
     /// - [`Error::InvalidInput`] when a directory without a manifest holds
     ///   other files, and, in a build without `durability`, when the
     ///   directory holds a non-empty `wal.log`: writes logged by a durable
@@ -285,11 +382,14 @@ impl Lsm {
         let secure = config.secure_delete_enabled();
         let graveyard = secure.then(|| Arc::new(crate::wipe::Graveyard::default()));
         let mut durability = Durability::open(&dir, secure)?;
-        let (run_names, manifest_seq) = match manifest {
-            Some(m) => (m.runs, m.next_seq),
+        let (run_names, manifest_seq, value_metas) = match manifest {
+            Some(m) => (m.runs, m.next_seq, m.values),
             None => {
-                Manifest::store(&dir, 0, &[])?;
-                (Vec::new(), 0)
+                // A new store that separates values is version 2 from the
+                // start.
+                let values = config.value_separation_bytes().map(|_| Vec::new());
+                Manifest::store(&dir, 0, &[], values.as_deref())?;
+                (Vec::new(), 0, values)
             }
         };
         let live: HashSet<&str> = run_names.iter().map(String::as_str).collect();
@@ -344,6 +444,29 @@ impl Lsm {
             runs.push(Arc::new(table));
         }
 
+        // The value files. A version 1 manifest with value files beside it
+        // was written over a store that separates values by a build before
+        // 1.13 (its `rebuild_manifest` writes version 1): the files are
+        // taken back and the manifest is version 2 again. A version 1 store
+        // opened with value separation for the first time becomes version 2
+        // here. Either way before anything is removed below, so the value
+        // files are never taken for orphans.
+        let (separated, value_metas, upgrade) = match value_metas {
+            Some(metas) => (true, metas, false),
+            None => {
+                let found = value_files_in(&dir)?;
+                if found.is_empty() && config.value_separation_bytes().is_none() {
+                    (false, Vec::new(), false)
+                } else {
+                    (true, adopt_values(&dir, &found)?, true)
+                }
+            }
+        };
+        let values = open_values(&dir, &value_metas, graveyard.as_ref())?;
+        if upgrade {
+            Manifest::store(&dir, manifest_seq, &run_names, Some(&value_metas))?;
+        }
+
         // Reclaim orphans (temporaries and runs no longer in the manifest) and
         // make sure the next sequence number is past every file on disk. The
         // manifest was read and every run it names opened, so a run file it
@@ -375,6 +498,19 @@ impl Lsm {
                         .map_err(|e| Error::io("remove orphan run", e))?;
                     removed = true;
                 }
+            } else if let Some(seq) = vlog::seq_of(&name) {
+                // A value file the manifest does not name: from a flush or
+                // compaction that failed before its commit, or one a
+                // compaction replaced.
+                let after = seq
+                    .checked_add(1)
+                    .ok_or_else(|| Error::corruption("run sequence number at its maximum"))?;
+                next_seq = next_seq.max(after);
+                if !values.contains_key(&seq) {
+                    crate::wipe::remove(&entry.path(), secure)
+                        .map_err(|e| Error::io("remove orphan value file", e))?;
+                    removed = true;
+                }
             }
         }
         if removed {
@@ -393,6 +529,7 @@ impl Lsm {
             inner: RwLock::new(Inner {
                 memtable,
                 runs,
+                values: Arc::new(values),
                 durability,
             }),
             next_seq: AtomicU64::new(next_seq),
@@ -407,6 +544,7 @@ impl Lsm {
             compaction_bytes: AtomicUsize::new(0),
             graveyard,
             manual: Mutex::new(()),
+            separated,
             #[cfg(test)]
             inject_panic: AtomicBool::new(false),
         });
@@ -455,6 +593,13 @@ impl Lsm {
     /// (`durability`) is left as it is; the next open replays it over the
     /// runs.
     ///
+    /// In a store that separates values (since 1.13) the value files present
+    /// are checked and named too, in a version 2 manifest, each counted as
+    /// wholly live; the next compaction counts what is. A manifest of a newer
+    /// format is not replaced. A store whose manifest a build before 1.13
+    /// rebuilt (that build writes version 1 and leaves the value files) needs
+    /// no rebuild here: [`open`](Lsm::open) takes the value files back.
+    ///
     /// The directory may still hold run files that a flush or compaction
     /// left when it failed before its commit; an open would have removed
     /// them, and the rebuilt manifest names them too. A compaction's leftover
@@ -475,6 +620,8 @@ impl Lsm {
     ///   (an unreadable manifest is not replaced) or the new manifest cannot be
     ///   written, and the error [`open`](Lsm::open) returns when another
     ///   handle has the directory open.
+    /// - [`Error::NewerFormat`] if the manifest is of a later format version
+    ///   (since 1.13); it is left as it is.
     ///
     /// # Examples
     ///
@@ -498,10 +645,16 @@ impl Lsm {
         let dir = dir.as_ref();
         let _lock = DirLock::acquire(dir)?;
 
+        let mut was_separated = false;
         match Manifest::load(dir) {
             Ok(Some(manifest)) => {
+                let mut names: Vec<String> = manifest.runs.clone();
+                if let Some(values) = &manifest.values {
+                    was_separated = true;
+                    names.extend(values.iter().map(|v| vlog::file_name(v.seq)));
+                }
                 let mut all_present = true;
-                for name in &manifest.runs {
+                for name in &names {
                     match fs::metadata(dir.join(name)) {
                         Ok(_) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => all_present = false,
@@ -516,21 +669,29 @@ impl Lsm {
             }
             // Missing or damaged: rebuild.
             Ok(None) | Err(Error::Corruption { .. }) => {}
-            // A manifest that could not be read is not replaced.
+            // A manifest that could not be read, or one of a newer format,
+            // is not replaced.
             Err(err) => return Err(err),
         }
 
         let mut seqs = Vec::new();
+        let mut value_seqs = Vec::new();
         for entry in fs::read_dir(dir).map_err(|e| Error::io("scan database directory", e))? {
             let entry = entry.map_err(|e| Error::io("read directory entry", e))?;
-            if let Some(seq) = manifest::seq_of(&entry.file_name().to_string_lossy()) {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if let Some(seq) = manifest::seq_of(&name) {
                 seqs.push(seq);
+            } else if let Some(seq) = vlog::seq_of(&name) {
+                value_seqs.push(seq);
             }
         }
         // Newest first.
         seqs.sort_unstable_by(|a, b| b.cmp(a));
-        let next_seq = match seqs.first() {
-            Some(&newest) => newest
+        value_seqs.sort_unstable();
+        let newest = seqs.first().copied().max(value_seqs.last().copied());
+        let next_seq = match newest {
+            Some(newest) => newest
                 .checked_add(1)
                 .ok_or_else(|| Error::corruption("run sequence number at its maximum"))?,
             None => 0,
@@ -544,6 +705,13 @@ impl Lsm {
             // checked when it is read.
             let _ = SsTable::open_with(&dir.join(name), true)?;
         }
+        // Value files are checked the same way, and named again with every
+        // byte counted live; the next compaction counts what is.
+        let values = if was_separated || !value_seqs.is_empty() {
+            Some(adopt_values(dir, &value_seqs)?)
+        } else {
+            None
+        };
 
         let current = dir.join(manifest::MANIFEST);
         match fs::metadata(&current) {
@@ -552,7 +720,7 @@ impl Lsm {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(Error::io("stat manifest", e)),
         }
-        Manifest::store(dir, next_seq, &names)?;
+        Manifest::store(dir, next_seq, &names, values.as_deref())?;
         Ok(names.len())
     }
 
@@ -812,9 +980,18 @@ impl Lsm {
     /// runs, and a run a read let go of was wiped only at the next flush,
     /// compaction, or close.
     ///
+    /// In a store that separates values ([`LsmConfig::value_separation`]),
+    /// the merge carries pointers and leaves the values in their files, and
+    /// counts what each file still holds. A value file it finds past the
+    /// [`value_file_rewrite`](LsmConfig::value_file_rewrite) bound is
+    /// rewritten before this returns; with secure deletion every value file
+    /// holding a deleted or overwritten value is, so that value is in no
+    /// file afterwards. Since 1.13.
+    ///
     /// Cost: one compaction of the whole store: it reads every run and
     /// writes the live data once (twice, counting the zeros, with secure
-    /// deletion). Reads and writes go on meanwhile.
+    /// deletion). Reads and writes go on meanwhile. A separated value is not
+    /// written again unless its file is rewritten.
     ///
     /// # Examples
     ///
@@ -839,20 +1016,38 @@ impl Lsm {
     pub fn compact(&self) -> Result<()> {
         let _one = self.engine.manual.lock().unwrap_or_else(|p| p.into_inner());
         self.engine.flush()?;
-        while !self.engine.compact_once()? {
-            // The background compactor is merging: wait for it to end, then
-            // merge what it did not take.
-            let mut state = self
-                .engine
-                .compaction
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            while state.running {
-                state = self
+        // In a store that separates values, the value files the merge finds
+        // past the bound are rewritten before this returns; with secure
+        // deletion, every one that holds a deleted or overwritten value. The
+        // merge is what finds them, so that takes a second pass. Two are
+        // enough: the second rewrites every file the first found, and what
+        // it writes is live at the time. More passes could run without end
+        // while other threads keep overwriting.
+        let purge = self.engine.graveyard.is_some();
+        for pass in 0..2 {
+            while !self.engine.compact_once(purge)? {
+                // The background compactor is merging: wait for it to end,
+                // then merge what it did not take.
+                let mut state = self
                     .engine
-                    .cond
-                    .wait(state)
+                    .compaction
+                    .lock()
                     .unwrap_or_else(|p| p.into_inner());
+                while state.running {
+                    state = self
+                        .engine
+                        .cond
+                        .wait(state)
+                        .unwrap_or_else(|p| p.into_inner());
+                }
+            }
+            if pass == 1
+                || self
+                    .engine
+                    .to_rewrite(&self.engine.read_guard().values, purge)
+                    .is_empty()
+            {
+                break;
             }
         }
         self.engine.wipe_replaced()
@@ -914,6 +1109,38 @@ impl Lsm {
     #[must_use]
     pub fn memory(&self) -> MemoryUsage {
         self.engine.memory()
+    }
+
+    /// The store's value files: how many, their bytes, and the bytes runs
+    /// point to. All zero for a store that keeps its values in its runs.
+    /// Since 1.13.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use lsm_db::{Lsm, LsmConfig};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let db = Lsm::open_with(dir.path(), LsmConfig::new().value_separation(1024))?;
+    /// db.put(b"a", vec![1u8; 4096])?;
+    /// db.flush()?;
+    /// let space = db.value_space();
+    /// assert_eq!(space.files(), 1);
+    /// assert_eq!(space.bytes(), space.live_bytes());
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn value_space(&self) -> ValueSpace {
+        let inner = self.engine.read_guard();
+        let mut space = ValueSpace::default();
+        for live in inner.values.values() {
+            space.files += 1;
+            space.bytes += live.file.size();
+            space.live_bytes += live.live;
+        }
+        space
     }
 
     /// Change the write buffer's capacity while the engine runs. Since 1.10.
@@ -1003,7 +1230,7 @@ impl Lsm {
     /// background thread.
     #[cfg(test)]
     pub(crate) fn compact_now(&self) -> Result<()> {
-        self.engine.compact_once().map(|_| ())
+        self.engine.compact_once(false).map(|_| ())
     }
 
     /// The number of live on-disk runs. Test-only.
@@ -1064,37 +1291,27 @@ impl Engine {
     }
 
     fn write(&self, batch: Batch) -> Result<()> {
-        let ops: Vec<(Vec<u8>, Record)> = batch
-            .into_ops()
-            .into_iter()
-            .map(|(key, op)| {
-                let record = match op {
-                    Op::Put(value) => Record::Value(value),
-                    Op::Delete => Record::Tombstone,
-                };
-                (key, record)
-            })
-            .collect();
-        for (key, record) in &ops {
-            format::check_lengths(key, record.as_entry())?;
+        let ops: Vec<(Vec<u8>, Op)> = batch.into_ops();
+        for (key, op) in &ops {
+            format::check_lengths(key, op.as_entry())?;
         }
 
         let mut inner = self.write_guard();
         // The whole batch is logged as one record, so it is recovered atomically.
         inner.durability.log_batch(&ops)?;
-        for (key, record) in &ops {
-            inner.memtable.apply(key, record.as_entry());
+        for (key, op) in &ops {
+            inner.memtable.apply(key, op.as_entry());
         }
         self.maybe_flush(&mut inner)
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let runs = {
+        let (runs, values) = {
             let inner = self.read_guard();
             match inner.memtable.get(key) {
                 Some(format::Entry::Value(value)) => return Ok(Some(value.to_vec())),
                 Some(format::Entry::Tombstone) => return Ok(None),
-                None => inner.runs.clone(),
+                None => (inner.runs.clone(), Arc::clone(&inner.values)),
             }
         };
         // Runs are searched newest first, with no lock held. The bloom filter
@@ -1105,6 +1322,7 @@ impl Engine {
             }
             match run.lookup(key)? {
                 Some(Record::Value(value)) => return Ok(Some(value)),
+                Some(Record::Pointer(ptr)) => return resolve(&values, ptr, key).map(Some),
                 Some(Record::Tombstone) => return Ok(None),
                 None => {}
             }
@@ -1122,7 +1340,7 @@ impl Engine {
         }
         let start = range.start_bound().map(Vec::as_slice);
         let end = range.end_bound().map(Vec::as_slice);
-        let (mem, runs) = {
+        let (mem, runs, values) = {
             let inner = self.read_guard();
             // The buffer's values are live, so its first `limit` values
             // bound the result: every pair returned is at or below the last
@@ -1138,7 +1356,7 @@ impl Engine {
                     }
                 }
             }
-            (mem, inner.runs.clone())
+            (mem, inner.runs.clone(), Arc::clone(&inner.values))
         };
 
         // Each run starts at the block that can hold the range's start, so
@@ -1148,10 +1366,15 @@ impl Engine {
         let cursors = runs.iter().map(|r| r.cursor_from(start)).collect();
         let mut out = Vec::new();
         for item in Merge::new(mem, cursors) {
-            let (key, value) = item?;
+            let (key, record) = item?;
             match position(&range, &key) {
                 Pos::Below => {}
                 Pos::In => {
+                    let value = match record {
+                        Record::Value(value) => value,
+                        Record::Pointer(ptr) => resolve(&values, ptr, &key)?,
+                        Record::Tombstone => continue,
+                    };
                     out.push((key, value));
                     if out.len() == limit {
                         break;
@@ -1189,26 +1412,28 @@ impl Engine {
         let final_path = self.dir.join(&name);
         // Until the manifest names the run, every file this flush makes is
         // removed on an error.
-        let mut cleanup = Cleanup::new(
-            [
-                tmp.clone(),
-                final_path.clone(),
-                bloom::sidecar_path(&final_path),
-                bloom::sidecar_tmp_path(&final_path),
-            ],
-            self.graveyard.is_some(),
-        );
+        let mut cleanup = self.cleanup(seq, &tmp, &final_path);
 
         // The memtable stays as it is until the manifest names the new run:
         // a flush that fails anywhere before leaves every write readable,
         // and the next flush tries again.
-        let table = self.write_run(&inner.memtable, &tmp, &final_path)?;
+        let (table, value_file) = self.write_run(&inner.memtable, seq, &tmp, &final_path)?;
         let run = Arc::new(table);
         let mut new_runs = Vec::with_capacity(inner.runs.len() + 1);
         new_runs.push(run);
         new_runs.extend(inner.runs.iter().cloned());
-        let names: Vec<String> = new_runs.iter().map(|r| r.file_name()).collect();
-        Manifest::install(&self.dir, self.next_seq.load(Ordering::SeqCst), &names)?;
+        let mut new_values = (*inner.values).clone();
+        if let Some(file) = value_file {
+            let live = file.size();
+            let _ = new_values.insert(
+                seq,
+                LiveValues {
+                    file: Arc::new(file),
+                    live,
+                },
+            );
+        }
+        self.install_manifest(&new_runs, &new_values)?;
         // The manifest on disk names the run now, so its files stay whatever
         // happens next. If the directory sync fails the flush still fails and
         // the memtable is kept: the next flush writes it again and its
@@ -1219,6 +1444,7 @@ impl Engine {
         crate::fault::check("sync manifest directory")?;
         crate::fault::sync_dir(&self.dir)?;
         inner.runs = new_runs;
+        inner.values = Arc::new(new_values);
         inner.memtable.clear();
 
         // The flushed writes are now durable in the run, so the log that held
@@ -1232,15 +1458,32 @@ impl Engine {
     }
 
     /// Write `memtable` as the run at `final_path` (through `tmp`), with its
-    /// bloom sidecar, and open it: everything a flush does before the
+    /// bloom sidecar and its value file (values at or above the store's
+    /// threshold), and open them: everything a flush does before the
     /// manifest commit.
-    fn write_run(&self, memtable: &MemTable, tmp: &Path, final_path: &Path) -> Result<SsTable> {
+    fn write_run(
+        &self,
+        memtable: &MemTable,
+        seq: u64,
+        tmp: &Path,
+        final_path: &Path,
+    ) -> Result<(SsTable, Option<ValueFile>)> {
         let mut writer = SsTableWriter::create(tmp)?;
+        let mut values = ValueOut::new(self, seq, "write value file", "install value file");
         let mut filter = bloom::builder(memtable.len());
         for (key, entry) in memtable.iter() {
-            writer.push(key, entry)?;
+            match entry {
+                format::Entry::Value(value) if self.separates(value) => {
+                    let ptr = values.append(key, value)?;
+                    writer.push(key, Stored::Pointer(ptr))?;
+                }
+                _ => writer.push(key, entry)?,
+            }
             filter.add(key);
         }
+        // The value file is synced and in place before the run that points
+        // into it is finished.
+        let value_file = values.finish()?;
         crate::fault::check("write flushed run")?;
         writer.finish()?;
         crate::fault::check("install flushed run")?;
@@ -1260,7 +1503,70 @@ impl Engine {
         table.attach_filter(filter);
         table.attach_cache(Arc::clone(&self.cache));
         table.attach_graveyard(self.graveyard.clone());
-        Ok(table)
+        Ok((table, value_file))
+    }
+
+    /// The files a flush or compaction with sequence number `seq` makes,
+    /// removed on an error until the manifest names them.
+    fn cleanup(&self, seq: u64, tmp: &Path, final_path: &Path) -> Cleanup {
+        let value_path = self.dir.join(vlog::file_name(seq));
+        Cleanup::new(
+            vec![
+                tmp.to_path_buf(),
+                final_path.to_path_buf(),
+                bloom::sidecar_path(final_path),
+                bloom::sidecar_tmp_path(final_path),
+                value_tmp(&value_path),
+                value_path,
+            ],
+            self.graveyard.is_some(),
+        )
+    }
+
+    /// Whether a flush or compaction puts `value` in a value file.
+    fn separates(&self, value: &[u8]) -> bool {
+        self.separated
+            && self
+                .config
+                .value_separation_bytes()
+                .is_some_and(|min| value.len() >= min)
+    }
+
+    /// Install a manifest naming `runs` and, in a store that separates
+    /// values, `values`.
+    fn install_manifest(&self, runs: &[Arc<SsTable>], values: &ValueSet) -> Result<()> {
+        let names: Vec<String> = runs.iter().map(|r| r.file_name()).collect();
+        let metas: Option<Vec<ValueMeta>> = self.separated.then(|| {
+            values
+                .iter()
+                .map(|(&seq, live)| ValueMeta {
+                    seq,
+                    size: live.file.size(),
+                    live: live.live,
+                })
+                .collect()
+        });
+        Manifest::install(
+            &self.dir,
+            self.next_seq.load(Ordering::SeqCst),
+            &names,
+            metas.as_deref(),
+        )
+    }
+
+    /// The value files a compaction rewrites: those whose garbage has reached
+    /// the store's bound, or with `purge` every one that holds any.
+    fn to_rewrite(&self, values: &ValueSet, purge: bool) -> BTreeSet<u64> {
+        let bound = u64::from(self.config.value_file_rewrite_percent());
+        values
+            .iter()
+            .filter(|(_, live)| {
+                let size = live.file.size();
+                let garbage = size.saturating_sub(live.live);
+                garbage > 0 && (purge || garbage.saturating_mul(100) >= size.saturating_mul(bound))
+            })
+            .map(|(&seq, _)| seq)
+            .collect()
     }
 
     /// Merge every current run into a single new run, then swap it in.
@@ -1304,7 +1610,8 @@ impl Engine {
     }
 
     /// Run one compaction; `Ok(false)` when another is already running.
-    fn compact_once(&self) -> Result<bool> {
+    /// With `purge`, every value file holding garbage is rewritten.
+    fn compact_once(&self, purge: bool) -> Result<bool> {
         if self.compacting.swap(true, Ordering::AcqRel) {
             return Ok(false); // another compaction is already running
         }
@@ -1315,7 +1622,7 @@ impl Engine {
                 self.0.store(false, Ordering::Release);
             }
         }
-        let _running = Running(&self.compacting);
+        let running = Running(&self.compacting);
         // The compaction's heap figure falls back to 0 however it ends.
         struct Holding<'a>(&'a AtomicUsize);
         impl Drop for Holding<'_> {
@@ -1324,7 +1631,15 @@ impl Engine {
             }
         }
         let _holding = Holding(&self.compaction_bytes);
-        self.compact_inner().map(|()| true)
+        let more = self.compact_inner(purge)?;
+        // Ask for the rewrite only once this compaction no longer counts as
+        // running: the compactor could otherwise wake, find it running, and
+        // drop the request.
+        drop(running);
+        if more {
+            self.signal_compaction();
+        }
+        Ok(true)
     }
 
     /// Wipe the replaced runs no read holds any longer (secure deletion).
@@ -1337,15 +1652,21 @@ impl Engine {
         }
     }
 
-    fn compact_inner(&self) -> Result<()> {
-        // Snapshot the runs to merge. Anything flushed after this stays newer
-        // than the output and is preserved by the swap.
-        let inputs: Vec<Arc<SsTable>> = {
+    /// Merge, and report whether the merge found a value file past the
+    /// bound, which the next compaction is to rewrite.
+    fn compact_inner(&self, purge: bool) -> Result<bool> {
+        // Snapshot the runs to merge and the value files they point into.
+        // Anything flushed after this stays newer than the output and is
+        // preserved by the swap; its value file is its own, so it is not in
+        // the snapshot either.
+        let (inputs, values, rewrite) = {
             let inner = self.read_guard();
-            if inner.runs.len() < 2 {
-                return Ok(());
+            let rewrite = self.to_rewrite(&inner.values, purge);
+            // One run is merged again only to rewrite value files.
+            if inner.runs.is_empty() || (inner.runs.len() < 2 && rewrite.is_empty()) {
+                return Ok(false);
             }
-            inner.runs.clone()
+            (inner.runs.clone(), Arc::clone(&inner.values), rewrite)
         };
 
         // Size the output filter from the sum of input entry counts: an upper
@@ -1364,18 +1685,20 @@ impl Engine {
         let final_path = self.dir.join(&name);
         // Every file this compaction makes is removed unless the manifest
         // names the output, on an error and on a panic alike.
-        let mut cleanup = Cleanup::new(
-            [
-                tmp.clone(),
-                final_path.clone(),
-                bloom::sidecar_path(&final_path),
-                bloom::sidecar_tmp_path(&final_path),
-            ],
-            self.graveyard.is_some(),
-        );
+        let mut cleanup = self.cleanup(seq, &tmp, &final_path);
         let mut filter = bloom::builder(capacity);
-        {
+        // The bytes each value file in the snapshot still holds for the
+        // output: what the next manifest records as live. A file the output
+        // no longer points into goes.
+        let mut kept: BTreeMap<u64, u64> = BTreeMap::new();
+        let value_file = {
             let mut writer = SsTableWriter::create(&tmp)?;
+            let mut out_values = ValueOut::new(
+                self,
+                seq,
+                "write compacted values",
+                "install compacted values",
+            );
             let cursors = inputs.iter().map(|r| r.cursor()).collect();
             // Merging every run, so this output is the only level — tombstones
             // have nothing left to mask and are dropped.
@@ -1384,23 +1707,57 @@ impl Engine {
                 .store(filter_bytes + writer.heap_bytes(), Ordering::Relaxed);
             let mut since = 0u32;
             for item in Merge::new(Vec::new(), cursors) {
-                let (key, value) = item?;
-                writer.push(&key, format::Entry::Value(&value))?;
+                let (key, record) = item?;
+                match record {
+                    // A large value still in a run: from before the store
+                    // separated values, or a flush without the setting.
+                    Record::Value(value) if self.separates(&value) => {
+                        let ptr = out_values.append(&key, &value)?;
+                        writer.push(&key, Stored::Pointer(ptr))?;
+                    }
+                    Record::Value(value) => writer.push(&key, Stored::Value(&value))?,
+                    // The live values of a file being rewritten move to this
+                    // compaction's value file.
+                    Record::Pointer(ptr) if rewrite.contains(&ptr.file) => {
+                        let value = resolve(&values, ptr, &key)?;
+                        let ptr = out_values.append(&key, &value)?;
+                        writer.push(&key, Stored::Pointer(ptr))?;
+                    }
+                    // Any other pointer is carried as it is; its value is
+                    // not read.
+                    Record::Pointer(ptr) => {
+                        if !values.contains_key(&ptr.file) {
+                            return Err(Error::corruption(
+                                "a run points into a value file the manifest does not name",
+                            ));
+                        }
+                        let live = kept.entry(ptr.file).or_insert(0);
+                        *live = live.saturating_add(u64::from(ptr.len));
+                        writer.push(&key, Stored::Pointer(ptr))?;
+                    }
+                    Record::Tombstone => continue,
+                }
                 filter.add(&key);
                 since += 1;
                 if since == 1024 {
                     since = 0;
-                    self.compaction_bytes
-                        .store(filter_bytes + writer.heap_bytes(), Ordering::Relaxed);
+                    self.compaction_bytes.store(
+                        filter_bytes + writer.heap_bytes() + out_values.heap_bytes(),
+                        Ordering::Relaxed,
+                    );
                 }
             }
             #[cfg(test)]
             if self.inject_panic.swap(false, Ordering::SeqCst) {
                 panic!("injected compaction panic");
             }
+            // The value file is synced and in place before the run that
+            // points into it is finished.
+            let value_file = out_values.finish()?;
             crate::fault::check("write compacted run")?;
             writer.finish()?;
-        }
+            value_file
+        };
         crate::fault::check("install compacted run")?;
         fs::rename(&tmp, &final_path).map_err(|e| Error::io("install compacted run", e))?;
 
@@ -1417,7 +1774,7 @@ impl Engine {
 
         // Swap: drop the inputs, keep any runs flushed during the merge, append
         // the output as the oldest run.
-        {
+        let more = {
             let mut inner = self.write_guard();
             let mut new_runs: Vec<Arc<SsTable>> = inner
                 .runs
@@ -1427,10 +1784,43 @@ impl Engine {
                 .collect();
             new_runs.push(Arc::clone(&output));
 
-            let names: Vec<String> = new_runs.iter().map(|r| r.file_name()).collect();
+            // The value files: those of runs flushed during the merge stay as
+            // they are; of the snapshot's, those the output points into stay
+            // with what it holds of them, and the rest go.
+            let mut new_values = ValueSet::new();
+            let mut dropped = Vec::new();
+            for (&file_seq, live) in inner.values.iter() {
+                if !values.contains_key(&file_seq) {
+                    let _ = new_values.insert(file_seq, live.clone());
+                    continue;
+                }
+                match kept.get(&file_seq) {
+                    Some(&bytes) => {
+                        let _ = new_values.insert(
+                            file_seq,
+                            LiveValues {
+                                file: Arc::clone(&live.file),
+                                live: bytes,
+                            },
+                        );
+                    }
+                    None => dropped.push(Arc::clone(&live.file)),
+                }
+            }
+            if let Some(file) = value_file {
+                let live = file.size();
+                let _ = new_values.insert(
+                    seq,
+                    LiveValues {
+                        file: Arc::new(file),
+                        live,
+                    },
+                );
+            }
+
             // The manifest rename is the commit point. If it fails the output
             // is removed and the live set is unchanged.
-            Manifest::install(&self.dir, self.next_seq.load(Ordering::SeqCst), &names)?;
+            self.install_manifest(&new_runs, &new_values)?;
             // From here the manifest on disk names the output, so it stays.
             // A failed directory sync leaves the live set unchanged in memory:
             // the inputs stay live, and the next manifest written names them
@@ -1442,8 +1832,16 @@ impl Engine {
             for input in &inputs {
                 input.mark_obsolete();
             }
+            for file in &dropped {
+                file.mark_obsolete();
+            }
             inner.runs = new_runs;
-        }
+            // A file the merge found mostly garbage is rewritten by the next
+            // compaction, which runs at once.
+            let more = !self.to_rewrite(&new_values, false).is_empty();
+            inner.values = Arc::new(new_values);
+            more
+        };
         // No new read reaches the inputs, so their cached blocks only take
         // the room of live ones: drop them now rather than wait for eviction.
         for input in &inputs {
@@ -1456,7 +1854,8 @@ impl Engine {
         }
         // Drop the snapshot; obsolete files are removed once no reader holds them.
         drop(inputs);
-        Ok(())
+        drop(values);
+        Ok(more)
     }
 
     /// Ask the background compactor to wipe the queued runs.
@@ -1482,17 +1881,87 @@ impl Engine {
     }
 }
 
+/// The temporary name a value file is written under.
+fn value_tmp(path: &Path) -> PathBuf {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    PathBuf::from(tmp)
+}
+
+/// The value file a flush or compaction writes, created at its first value.
+struct ValueOut<'a> {
+    engine: &'a Engine,
+    seq: u64,
+    writer: Option<ValueWriter>,
+    /// The fault points before the sync and before the rename.
+    write_point: &'static str,
+    install_point: &'static str,
+}
+
+impl<'a> ValueOut<'a> {
+    fn new(
+        engine: &'a Engine,
+        seq: u64,
+        write_point: &'static str,
+        install_point: &'static str,
+    ) -> Self {
+        ValueOut {
+            engine,
+            seq,
+            writer: None,
+            write_point,
+            install_point,
+        }
+    }
+
+    fn path(&self) -> PathBuf {
+        self.engine.dir.join(vlog::file_name(self.seq))
+    }
+
+    /// Append `key` and `value` and return the pointer to put in the run.
+    fn append(&mut self, key: &[u8], value: &[u8]) -> Result<ValuePtr> {
+        let writer = match &mut self.writer {
+            Some(writer) => writer,
+            None => self
+                .writer
+                .insert(ValueWriter::create(&value_tmp(&self.path()), self.seq)?),
+        };
+        writer.append(key, value)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.writer.as_ref().map_or(0, ValueWriter::heap_bytes)
+    }
+
+    /// Sync the file and rename it into place, if a value was written, and
+    /// open it. The directory sync before the manifest commit makes the name
+    /// durable.
+    fn finish(self) -> Result<Option<ValueFile>> {
+        let path = self.path();
+        let Some(writer) = self.writer else {
+            return Ok(None);
+        };
+        crate::fault::check(self.write_point)?;
+        writer.finish()?;
+        crate::fault::check(self.install_point)?;
+        fs::rename(value_tmp(&path), &path).map_err(|e| Error::io("install value file", e))?;
+        let mut file = ValueFile::open(&path)?;
+        file.attach_graveyard(self.engine.graveyard.clone());
+        Ok(Some(file))
+    }
+}
+
 /// Files a flush or compaction made, removed on drop unless the manifest
 /// came to name them.
 struct Cleanup {
-    paths: [PathBuf; 4],
+    paths: Vec<PathBuf>,
     armed: bool,
     /// Wipe the files rather than unlink them.
     secure: bool,
 }
 
 impl Cleanup {
-    fn new(paths: [PathBuf; 4], secure: bool) -> Self {
+    fn new(paths: Vec<PathBuf>, secure: bool) -> Self {
         Cleanup {
             paths,
             armed: true,
@@ -1540,7 +2009,7 @@ fn compactor_loop(engine: &Engine) {
         // and the next trigger tries again.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if compact {
-                let _ran = engine.compact_once()?;
+                let _ran = engine.compact_once(false)?;
             }
             // What a read still holds is queued when it lets go, which wakes
             // this loop again.
@@ -2696,3 +3165,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "vsep_tests.rs"]
+mod vsep_tests;
