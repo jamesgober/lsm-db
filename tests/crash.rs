@@ -192,6 +192,9 @@ impl Case {
 
     /// Run the steps, pushing how many writes are durable as that grows.
     fn workload(&self, dir: &Path, acks: &mut Acks<usize>) -> Result<(), Error> {
+        // The power is cut from the first acknowledgement on, so inside the
+        // open that makes the store as well.
+        acks.push(0);
         let mut config = self.config.clone();
         let mut db = Lsm::open_with(dir, config.clone())?;
         let mut writes = 0;
@@ -476,6 +479,7 @@ impl Case {
         dir: &Path,
         acks: &mut Acks<Durable>,
     ) -> Result<(), Error> {
+        acks.push(0);
         // The fault can hit the open itself, and then not the next one.
         let open = || Lsm::open_with(dir, self.config.clone()).or_else(|_| self.reopen(dir));
         let mut db = open()?;

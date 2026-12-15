@@ -144,8 +144,8 @@ pub(crate) fn sync_name(dir: &Path, name: &str) -> Result<()> {
 /// Create `dir` and its missing parents, and sync the directories that hold
 /// the new names: without that a power loss can take a new store's whole
 /// directory with everything synced inside it. The directory holding `dir`
-/// is synced even when `dir` is there already, since the process that made
-/// it may have ended before it got to this.
+/// is synced even when `dir` is there already: the process that made it may
+/// have ended before it got to this, or been a build that did not do it.
 ///
 /// # Errors
 ///

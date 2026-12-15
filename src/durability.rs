@@ -384,7 +384,7 @@ mod enabled {
     fn wal_err(context: &'static str, e: WalError) -> Error {
         match e {
             WalError::Corruption { .. } => Error::corruption(
-                "write-ahead log damaged before its end, with intact records after the damage",
+                "write-ahead log damaged, and not by a write cut short; it was left as it is",
             ),
             other => Error::io(context, std::io::Error::other(other.to_string())),
         }

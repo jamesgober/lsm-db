@@ -9,7 +9,7 @@
 #╚═══════════════════════════════╝
 [package]
 name    = "lsm-db"
-version = "1.13.0"
+version = "1.13.1"
 
 # Minimum Supported Rust Version (MSRV)
 rust-version = "1.85"
@@ -96,7 +96,7 @@ error-forge = { version = "1.1", optional = true, default-features = false }
 
 # First-party primitives, each behind its own additive feature flag: durability
 # (0.4) and bloom (0.5). Optional so the default build pulls neither.
-wal-db    = { version = "1.4", optional = true, default-features = false }
+wal-db    = { version = "1.8.1", optional = true, default-features = false }
 # `serde` so a built filter can be persisted to / loaded from its sidecar; the
 # default hasher is fixed-seed, so a reloaded filter answers identically.
 # 1.1: hashing fixed little-endian with 64-bit lengths on every target (1.0

@@ -8,19 +8,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-Fixes for what a power loss could do to a store, found by running the engine and its log on a simulated disk that cuts the power at every point. No API or format change. The cases below were seen in that model, not on a real disk.
+### Added
+
+### Changed
+
+### Fixed
+
+### Security
+
+---
+
+## [1.13.1] - 2026-12-15
+
+Fixes for what a power loss could do to a store, found by running the engine and its log on a simulated disk that cuts the power at every point. No API or format change. The first fix below was also seen on real ext4 and XFS file systems with the power cut replayed from a log of the device's writes. The others were seen only in the model.
 
 ### Added
 
 - Crash tests (`tests/crash.rs`), built only with `RUSTFLAGS="--cfg outage"`: the engine and its `wal-db` log on the simulated disk of the `outage` kit, with a power cut at every point of each workload, failed writes, syncs, renames, and removals, and a second cut during recovery. CI runs them on Linux, macOS, and Windows, with `durability` and without. A normal build has no new dependency.
 
+### Changed
+
+- The `durability` feature requires `wal-db` 1.8.1. Older versions could refuse a log whose first record a power loss had cut short, and this engine starts a new log at every flush.
+- A damaged log is reported as `write-ahead log damaged, and not by a write cut short; it was left as it is`. The old text said intact records followed the damage, which was not always so.
+
 ### Fixed
 
-- **Windows: a flush could be lost to a power loss after `flush` returned.** The manifest was renamed into place and nothing flushed the rename, so the old manifest could come back, and the next open then removed the new run. With `durability` the log still held the writes, unless `secure_delete` had already zeroed it: there acknowledged writes could be lost. The renamed manifest is now flushed before anything is removed or returned. It costs one more sync per flush and per compaction on Windows, in a small local test about 10 ms on a 24 ms flush.
-- **Unix: a power loss could take the whole directory of a new store,** when the open had created it. Nothing synced the directory that holds its name. The open now syncs it, and every parent it creates.
+- **`durability` with `secure_delete`: a power loss just after a flush could lose acknowledged writes, or leave a store that did not open.** The flush zeroed the old log in place. The disk could get the later zeros and not the first ones, and the next open then replayed the oldest records of the log over newer data already in the runs. The log is now renamed to `wal.log.tmp`, and the rename made durable, before it is zeroed; an open wipes a leftover one. Present since 1.12.0. Upgrade if you use both settings.
+- **Windows: a flush could be lost to a power loss after `flush` returned.** The manifest was renamed into place and nothing flushed the rename, so the old manifest could come back, and the next open then removed the new run. With `durability` the log still held the writes, unless `secure_delete` had already zeroed it: there acknowledged writes could be lost. The renamed manifest is now flushed before anything is removed or returned. Present since 0.3.0 (on Unix until 1.3.0). It costs one more sync per flush and per compaction on Windows, in a small local test about 10 ms on a 24 ms flush.
+- **Unix: a power loss could take the whole directory of a new store,** when the open had created it. Nothing synced the directory that holds its name. Every open now syncs it, so a store made by an older version is covered too, and so are the parents an open creates.
 - **A failed write to the log could make the next open refuse the store** (`durability`). Later writes went into the log after the failed one, so a crash could leave damage with intact records behind it. The log is now opened again after a failure, which cuts the failed record or makes it durable.
-- **A power loss while `secure_delete` was zeroing the log could make the next open refuse the store.** The log is now renamed to `wal.log.tmp`, and the rename made durable, before it is zeroed. An open removes a leftover one.
-- **An open could remove runs that an older manifest still named,** when the process before it ended, or its sync failed, between renaming the manifest and making the rename durable, and the power was lost after that. The open now makes the manifest durable before it removes anything.
+- **An open could remove runs that an older manifest still named,** when the process before it ended, or its sync failed, between renaming the manifest and making the rename durable, and the power was lost after that. The older manifest then named files that were gone or zeroed, and the store did not open. Seen with `secure_delete` on. The open now makes the manifest durable before it removes anything.
 - **`rebuild_manifest` after a power loss during a compaction could bring back a deleted value,** because the run that held the deletion could be removed before the older run that held the value. Replaced runs are now removed oldest first, by a compaction and by an open.
 
 ---
@@ -750,7 +767,8 @@ Initial scaffold and repository bootstrap. No lsm-db logic yet &mdash; this rele
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.13.0...HEAD
+[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.13.1...HEAD
+[1.13.1]: https://github.com/jamesgober/lsm-db/compare/v1.13.0...v1.13.1
 [1.13.0]: https://github.com/jamesgober/lsm-db/compare/v1.12.1...v1.13.0
 [1.12.1]: https://github.com/jamesgober/lsm-db/compare/v1.12.0...v1.12.1
 [1.12.0]: https://github.com/jamesgober/lsm-db/compare/v1.11.0...v1.12.0

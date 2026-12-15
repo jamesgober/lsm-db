@@ -174,8 +174,8 @@ Open the database in `dir`, creating the directory if it does not exist, using
 the [default configuration](#lsmconfig). Any sorted run left by a previous
 session is reopened, so flushed data is visible immediately. A leftover
 temporary file from a flush interrupted by a crash is discarded — the previous
-run remains authoritative. On Unix the directories that hold the names of the
-new ones are synced too (since 1.13.1), so a power loss does not take a new
+run remains authoritative. On Unix every open also syncs the directory that
+holds the store's own name (since 1.13.1), so a power loss does not take a new
 store's directory with it.
 
 The handle holds the directory (since 1.4): a `LOCK` file in it is locked

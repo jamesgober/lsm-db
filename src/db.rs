@@ -358,8 +358,9 @@ impl Lsm {
         // a refused directory is left as it was. They run again below with
         // the lock held, which is what makes them hold.
         Durability::check(&dir)?;
-        if Manifest::load(&dir)?.is_none() {
-            crate::fault::create_dir_durably(&dir)?;
+        let is_new = Manifest::load(&dir)?.is_none();
+        crate::fault::create_dir_durably(&dir)?;
+        if is_new {
             check_new_store(&dir)?;
         }
 
