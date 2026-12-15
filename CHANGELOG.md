@@ -20,7 +20,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [1.13.1] - 2026-12-15
 
-Fixes for what a power loss could do to a store, found by running the engine and its log on a simulated disk that cuts the power at every point. No API or format change. The first fix below was also seen on real ext4 and XFS file systems with the power cut replayed from a log of the device's writes. The others were seen only in the model.
+**If you use the `durability` feature together with `secure_delete(true)`, update from 1.12.0, 1.12.1 or 1.13.0.** With both on, a power loss just after a flush can lose writes that were acknowledged. If you cannot update yet, turn `secure_delete` off until you can. Updating does not bring back writes already lost.
+
+Fixes for what a power loss could do to a store, found by running the engine and its log on a simulated disk that cuts the power at every point. No API or format change. The first one below also happened on real ext4 and XFS file systems under a simulated power cut. The others were seen only in the model.
+
+### Fixed
+
+- **`durability` with `secure_delete`: a power loss just after a flush could lose acknowledged writes, or leave a store that did not open.** The flush zeroed the old log in place. The disk could get the later zeros and not the first ones, and the next open then replayed the oldest records of the log over newer data already in the runs: the store opened without an error and some keys held older values. The log is now renamed to `wal.log.tmp`, and the rename made durable, before it is zeroed; an open wipes a leftover one. Present in 1.12.0 to 1.13.0.
+- **Windows: a flush could be lost to a power loss after `flush` returned.** The manifest was renamed into place and nothing flushed the rename, so the old manifest could come back, and the next open then removed the new run. With `durability` the log still held the writes, unless `secure_delete` had already zeroed it: there acknowledged writes could be lost. The renamed manifest is now flushed before anything is removed or returned. Present since 0.3.0 (on Unix until 1.3.0). It costs one more sync per flush and per compaction on Windows, in a small local test about 10 ms on a 24 ms flush.
+- **Unix: a power loss could take the whole directory of a new store,** when the open had created it. Nothing synced the directory that holds its name. Every open now syncs it, so a store made by an older version is covered too, and so are the parents an open creates.
+- **A failed write to the log could make the next open refuse the store** (`durability`). Later writes went into the log after the failed one, so a crash could leave damage with intact records behind it. The log is now opened again after a failure, which cuts the failed record or makes it durable.
+- **An open could remove runs that an older manifest still named,** when the process before it ended, or its sync failed, between renaming the manifest and making the rename durable, and the power was lost after that. The older manifest then named files that were gone or zeroed, and the store did not open. Seen with `secure_delete` on. The open now makes the manifest durable before it removes anything.
+- **`rebuild_manifest` after a power loss during a compaction could bring back a deleted value,** because the run that held the deletion could be removed before the older run that held the value. Replaced runs are now removed oldest first, by a compaction and by an open.
 
 ### Added
 
@@ -30,15 +41,6 @@ Fixes for what a power loss could do to a store, found by running the engine and
 
 - The `durability` feature requires `wal-db` 1.8.1. Older versions could refuse a log whose first record a power loss had cut short, and this engine starts a new log at every flush.
 - A damaged log is reported as `write-ahead log damaged, and not by a write cut short; it was left as it is`. The old text said intact records followed the damage, which was not always so.
-
-### Fixed
-
-- **`durability` with `secure_delete`: a power loss just after a flush could lose acknowledged writes, or leave a store that did not open.** The flush zeroed the old log in place. The disk could get the later zeros and not the first ones, and the next open then replayed the oldest records of the log over newer data already in the runs. The log is now renamed to `wal.log.tmp`, and the rename made durable, before it is zeroed; an open wipes a leftover one. Present since 1.12.0. Upgrade if you use both settings.
-- **Windows: a flush could be lost to a power loss after `flush` returned.** The manifest was renamed into place and nothing flushed the rename, so the old manifest could come back, and the next open then removed the new run. With `durability` the log still held the writes, unless `secure_delete` had already zeroed it: there acknowledged writes could be lost. The renamed manifest is now flushed before anything is removed or returned. Present since 0.3.0 (on Unix until 1.3.0). It costs one more sync per flush and per compaction on Windows, in a small local test about 10 ms on a 24 ms flush.
-- **Unix: a power loss could take the whole directory of a new store,** when the open had created it. Nothing synced the directory that holds its name. Every open now syncs it, so a store made by an older version is covered too, and so are the parents an open creates.
-- **A failed write to the log could make the next open refuse the store** (`durability`). Later writes went into the log after the failed one, so a crash could leave damage with intact records behind it. The log is now opened again after a failure, which cuts the failed record or makes it durable.
-- **An open could remove runs that an older manifest still named,** when the process before it ended, or its sync failed, between renaming the manifest and making the rename durable, and the power was lost after that. The older manifest then named files that were gone or zeroed, and the store did not open. Seen with `secure_delete` on. The open now makes the manifest durable before it removes anything.
-- **`rebuild_manifest` after a power loss during a compaction could bring back a deleted value,** because the run that held the deletion could be removed before the older run that held the value. Replaced runs are now removed oldest first, by a compaction and by an open.
 
 ---
 
