@@ -36,7 +36,6 @@
 //! values stay on disk and are read one block at a time, with a single positioned read (`pread` on
 //! Unix, `seek_read` on Windows) so concurrent readers share one file handle.
 
-use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -46,6 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::bloom::{self, RunFilter};
 use crate::cache::{BlockCache, BlockKey, DecodedBlock, IndexPart};
 use crate::crc::crc32c;
+use crate::disk::{File, OpenOptions};
 use crate::error::{Error, Result};
 use crate::format::{
     self, BlockEntries, FOOTER_CHECK_LEN, FOOTER_LEN, Footer, IndexEntries, MAGIC, Stored,
@@ -667,8 +667,8 @@ impl Drop for SsTable {
                 graveyard.bury(bloom::sidecar_path(&self.path));
                 return;
             }
-            let _ = std::fs::remove_file(&self.path);
-            let _ = std::fs::remove_file(bloom::sidecar_path(&self.path));
+            let _ = crate::disk::remove_file(&self.path);
+            let _ = crate::disk::remove_file(bloom::sidecar_path(&self.path));
         }
     }
 }

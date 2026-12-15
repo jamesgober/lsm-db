@@ -158,6 +158,14 @@ extern crate alloc;
 #[cfg(all(test, not(feature = "std")))]
 extern crate std;
 
+// The file system the engine uses: `std::fs`, or under `--cfg outage` the
+// crash-test kit's copy of it, which serves the paths of a simulated disk and
+// passes every other path to `std::fs` unchanged.
+#[cfg(all(feature = "std", outage))]
+pub(crate) use outage::fs as disk;
+#[cfg(all(feature = "std", not(outage)))]
+pub(crate) use std::fs as disk;
+
 #[cfg(feature = "std")]
 mod batch;
 #[cfg(feature = "std")]

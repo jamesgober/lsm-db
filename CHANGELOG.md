@@ -8,13 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+Fixes for what a power loss could do to a store, found by running the engine and its log on a simulated disk that cuts the power at every point. No API or format change. The cases below were seen in that model, not on a real disk.
+
 ### Added
 
-### Changed
+- Crash tests (`tests/crash.rs`), built only with `RUSTFLAGS="--cfg outage"`: the engine and its `wal-db` log on the simulated disk of the `outage` kit, with a power cut at every point of each workload, failed writes, syncs, renames, and removals, and a second cut during recovery. CI runs them on Linux, macOS, and Windows, with `durability` and without. A normal build has no new dependency.
 
 ### Fixed
 
-### Security
+- **Windows: a flush could be lost to a power loss after `flush` returned.** The manifest was renamed into place and nothing flushed the rename, so the old manifest could come back, and the next open then removed the new run. With `durability` the log still held the writes, unless `secure_delete` had already zeroed it: there acknowledged writes could be lost. The renamed manifest is now flushed before anything is removed or returned. It costs one more sync per flush and per compaction on Windows, in a small local test about 10 ms on a 24 ms flush.
+- **Unix: a power loss could take the whole directory of a new store,** when the open had created it. Nothing synced the directory that holds its name. The open now syncs it, and every parent it creates.
+- **A failed write to the log could make the next open refuse the store** (`durability`). Later writes went into the log after the failed one, so a crash could leave damage with intact records behind it. The log is now opened again after a failure, which cuts the failed record or makes it durable.
+- **A power loss while `secure_delete` was zeroing the log could make the next open refuse the store.** The log is now renamed to `wal.log.tmp`, and the rename made durable, before it is zeroed. An open removes a leftover one.
+- **An open could remove runs that an older manifest still named,** when the process before it ended, or its sync failed, between renaming the manifest and making the rename durable, and the power was lost after that. The open now makes the manifest durable before it removes anything.
+- **`rebuild_manifest` after a power loss during a compaction could bring back a deleted value,** because the run that held the deletion could be removed before the older run that held the value. Replaced runs are now removed oldest first, by a compaction and by an open.
 
 ---
 

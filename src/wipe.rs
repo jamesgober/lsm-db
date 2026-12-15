@@ -8,10 +8,11 @@
 //! (SSD wear levelling), or a snapshot may still keep them: overwriting
 //! cannot reach those copies.
 
-use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+
+use crate::disk as fs;
 
 /// Zeros written per call: large enough that the overwrite runs at disk
 /// speed, small enough to stay off the stack's limits on the heap.

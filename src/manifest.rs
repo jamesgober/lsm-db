@@ -43,9 +43,9 @@
 //! point into value files. A header with a higher version is
 //! [`Error::NewerFormat`].
 
-use std::fs;
 use std::path::Path;
 
+use crate::disk as fs;
 use crate::error::{Error, Result};
 
 /// Name of the manifest file inside the database directory.
@@ -178,8 +178,8 @@ impl Manifest {
         values: Option<&[ValueMeta]>,
     ) -> Result<()> {
         Self::install(dir, next_seq, runs, values)?;
-        // The rename is durable only once the directory is.
-        crate::fault::sync_dir(dir)
+        // The manifest is durable only once its name is.
+        crate::fault::sync_name(dir, MANIFEST)
     }
 
     /// Atomically replace the manifest in `dir`: write a temporary file, sync

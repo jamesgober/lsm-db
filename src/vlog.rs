@@ -28,12 +28,12 @@
 //! has reached the store's bound into its own new value file, and the old
 //! file goes once no read holds it.
 
-use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::disk::{File, OpenOptions};
 use crate::error::{Error, Result};
 use crate::format::{MAX_KEY_LEN, MAX_VALUE_LEN, ValuePtr, crc32c};
 
@@ -240,7 +240,7 @@ impl Drop for ValueFile {
                 graveyard.bury(self.path.clone());
                 return;
             }
-            let _ = std::fs::remove_file(&self.path);
+            let _ = crate::disk::remove_file(&self.path);
         }
     }
 }

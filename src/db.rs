@@ -22,7 +22,6 @@
 //! still holding it has finished (see [`SsTable`]'s `Drop`).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs;
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -33,6 +32,7 @@ use crate::batch::{Batch, Op};
 use crate::bloom::{self, RunFilter};
 use crate::cache::BlockCache;
 use crate::config::LsmConfig;
+use crate::disk as fs;
 use crate::durability::Durability;
 use crate::error::{Error, Result};
 use crate::format::{self, Stored, ValuePtr};
@@ -354,13 +354,12 @@ impl Lsm {
     /// ```
     pub fn open_with(dir: impl AsRef<Path>, config: LsmConfig) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir).map_err(|e| Error::io("create database directory", e))?;
-
         // The checks that can refuse a directory run first, reading only, so
         // a refused directory is left as it was. They run again below with
         // the lock held, which is what makes them hold.
         Durability::check(&dir)?;
         if Manifest::load(&dir)?.is_none() {
+            crate::fault::create_dir_durably(&dir)?;
             check_new_store(&dir)?;
         }
 
@@ -427,7 +426,7 @@ impl Lsm {
                     Some(filter)
                 }
                 bloom::Sidecar::Loaded(_) | bloom::Sidecar::Rejected => {
-                    let _ = std::fs::remove_file(bloom::sidecar_path(&path));
+                    let _ = fs::remove_file(bloom::sidecar_path(&path));
                     let rebuilt = table.rebuild_filter();
                     if let Some(filter) = &rebuilt {
                         // A sidecar that cannot be written is rebuilt again
@@ -472,21 +471,17 @@ impl Lsm {
         // manifest was read and every run it names opened, so a run file it
         // does not name is not live.
         let mut next_seq = manifest_seq;
-        let mut removed = false;
+        let mut orphans = Vec::new();
         for entry in fs::read_dir(&dir).map_err(|e| Error::io("scan database directory", e))? {
             let entry = entry.map_err(|e| Error::io("read directory entry", e))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.ends_with(".tmp") {
-                crate::wipe::remove(&entry.path(), secure)
-                    .map_err(|e| Error::io("remove temporary file", e))?;
-                removed = true;
+                orphans.push(((0, 0), entry.path(), "remove temporary file"));
             } else if let Some(run) = name.strip_suffix(".bloom") {
                 // A bloom sidecar whose run is not live is an orphan (e.g. from a
                 // compaction that crashed before its manifest commit).
                 if !live.contains(run) {
-                    crate::wipe::remove(&entry.path(), secure)
-                        .map_err(|e| Error::io("remove orphan bloom sidecar", e))?;
-                    removed = true;
+                    orphans.push(((0, 0), entry.path(), "remove orphan bloom sidecar"));
                 }
             } else if let Some(seq) = manifest::seq_of(&name) {
                 let after = seq
@@ -494,9 +489,7 @@ impl Lsm {
                     .ok_or_else(|| Error::corruption("run sequence number at its maximum"))?;
                 next_seq = next_seq.max(after);
                 if !live.contains(name.as_str()) {
-                    crate::wipe::remove(&entry.path(), secure)
-                        .map_err(|e| Error::io("remove orphan run", e))?;
-                    removed = true;
+                    orphans.push(((1, seq), entry.path(), "remove orphan run"));
                 }
             } else if let Some(seq) = vlog::seq_of(&name) {
                 // A value file the manifest does not name: from a flush or
@@ -507,13 +500,21 @@ impl Lsm {
                     .ok_or_else(|| Error::corruption("run sequence number at its maximum"))?;
                 next_seq = next_seq.max(after);
                 if !values.contains_key(&seq) {
-                    crate::wipe::remove(&entry.path(), secure)
-                        .map_err(|e| Error::io("remove orphan value file", e))?;
-                    removed = true;
+                    orphans.push(((2, seq), entry.path(), "remove orphan value file"));
                 }
             }
         }
-        if removed {
+        if !orphans.is_empty() {
+            // The manifest read above can be one whose rename never reached
+            // the disk: the process that wrote it ended, or its sync failed.
+            // The files it leaves out are all the older manifest has, so it
+            // is made durable before any of them goes.
+            crate::fault::sync_name(&dir, manifest::MANIFEST)?;
+            // Oldest run first, then the value files, as a compaction does.
+            orphans.sort();
+            for (_, path, context) in orphans {
+                crate::wipe::remove(&path, secure).map_err(|e| Error::io(context, e))?;
+            }
             crate::fault::sync_dir(&dir)?;
         }
 
@@ -607,7 +608,10 @@ impl Lsm {
     /// writes that the engine kept in memory and wrote again in a later run,
     /// so the leftover is older than that run; but a key in it that was
     /// deleted later and dropped by a compaction since then reads back.
-    /// Check the data after a rebuild.
+    /// A power loss can also leave some of the runs a compaction replaced.
+    /// They are removed oldest first (since 1.13.1), so where the file system
+    /// keeps removals in order, a deleted value does not come back with them;
+    /// where it does not, one can. Check the data after a rebuild.
     ///
     /// # Errors
     ///
@@ -1442,7 +1446,7 @@ impl Engine {
         // consistent with the files on disk.
         cleanup.disarm();
         crate::fault::check("sync manifest directory")?;
-        crate::fault::sync_dir(&self.dir)?;
+        crate::fault::sync_name(&self.dir, manifest::MANIFEST)?;
         inner.runs = new_runs;
         inner.values = Arc::new(new_values);
         inner.memtable.clear();
@@ -1659,7 +1663,7 @@ impl Engine {
         // Anything flushed after this stays newer than the output and is
         // preserved by the swap; its value file is its own, so it is not in
         // the snapshot either.
-        let (inputs, values, rewrite) = {
+        let (mut inputs, values, rewrite) = {
             let inner = self.read_guard();
             let rewrite = self.to_rewrite(&inner.values, purge);
             // One run is merged again only to rewrite value files.
@@ -1828,7 +1832,7 @@ impl Engine {
             // crash before that finds either manifest, each one complete.
             cleanup.disarm();
             crate::fault::check("sync manifest directory")?;
-            crate::fault::sync_dir(&self.dir)?;
+            crate::fault::sync_name(&self.dir, manifest::MANIFEST)?;
             for input in &inputs {
                 input.mark_obsolete();
             }
@@ -1852,8 +1856,14 @@ impl Engine {
             retired.retain(|run| run.strong_count() > 0);
             retired.extend(inputs.iter().map(Arc::downgrade));
         }
-        // Drop the snapshot; obsolete files are removed once no reader holds them.
-        drop(inputs);
+        // Drop the snapshot; obsolete files are removed once no reader holds
+        // them. The oldest run goes first and the value files last: if a
+        // power loss stops the removal part way, what is left of a deleted or
+        // overwritten value still has the newer run that says so beside it,
+        // which `rebuild_manifest` depends on.
+        while let Some(input) = inputs.pop() {
+            drop(input);
+        }
         drop(values);
         Ok(more)
     }

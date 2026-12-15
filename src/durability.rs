@@ -53,7 +53,7 @@ mod disabled {
         /// empty file, so a non-empty one holds writes that only such a
         /// build can replay.
         pub(crate) fn check(dir: &Path) -> Result<()> {
-            match std::fs::metadata(dir.join(WAL_FILE)) {
+            match crate::disk::metadata(dir.join(WAL_FILE)) {
                 Ok(meta) if meta.len() > 0 => Err(Error::invalid_input(
                     "wal.log holds writes that a build without the durability feature cannot \
                      replay; open the directory with the durability feature first",
@@ -122,14 +122,18 @@ mod enabled {
     /// against a corrupt count driving an unbounded allocation.
     const MAX_LEN: u32 = 1 << 30;
 
+    /// The name a log with secure deletion on is given while it is wiped. An
+    /// open removes it like any other temporary file.
+    const WAL_RETIRED: &str = "wal.log.tmp";
+
     /// A `wal-db`-backed write-ahead log.
     ///
     /// All methods are called under the engine's write lock, so the log is never
     /// touched concurrently — which is also what `truncate`/rotate require.
     #[derive(Debug)]
     pub(crate) struct Durability {
-        /// `None` only after a rotation removed the old log and could not
-        /// open a new one; the next use opens it again.
+        /// `None` after a rotation removed the old log and could not open a
+        /// new one, and after an append failed; the next use opens it again.
         wal: Option<Wal>,
         path: PathBuf,
         /// Wipe the emptied log rather than unlink it (secure deletion).
@@ -183,10 +187,15 @@ mod enabled {
         }
 
         fn append(&mut self, bytes: &[u8]) -> Result<()> {
-            let wal = self.wal()?;
-            let _ = wal
-                .append_and_sync(bytes)
-                .map_err(|e| wal_err("append to write-ahead log", e))?;
+            if let Err(e) = self.wal()?.append_and_sync(bytes) {
+                // The log ends in a record that is torn, missing, or not
+                // known to be on the disk. A record written after it would
+                // make that damage in the middle, which refuses the next
+                // open. So this handle takes no more: the next use opens the
+                // log again, which cuts the end or makes it durable.
+                self.wal = None;
+                return Err(wal_err("append to write-ahead log", e));
+            }
             Ok(())
         }
 
@@ -207,13 +216,31 @@ mod enabled {
         pub(crate) fn rotate(&mut self) -> Result<()> {
             self.wal = None; // close the handle before removing the file (Windows)
             if crate::fault::check("remove write-ahead log").is_ok() {
-                // With secure deletion the log is zeroed first: about the
-                // bytes the flush just wrote, under the same lock.
-                let _ = crate::wipe::remove(&self.path, self.secure);
+                if self.secure {
+                    let _ = self.wipe();
+                } else {
+                    let _ = crate::disk::remove_file(&self.path);
+                }
             }
             crate::fault::check("reopen write-ahead log")?;
             self.wal = Some(open_wal(&self.path, "reopen write-ahead log")?);
             Ok(())
+        }
+
+        /// Zero the log and remove it: about the bytes the flush just wrote,
+        /// under the same lock. It gives up its name first, and for good,
+        /// because a log a power loss left half zeroed would refuse the next
+        /// open. A crash in between leaves a temporary file, which the next
+        /// open wipes.
+        fn wipe(&self) -> Result<()> {
+            let dir = self.path.parent().unwrap_or(Path::new("."));
+            let retired = dir.join(WAL_RETIRED);
+            let wiped = |e| Error::io("wipe the write-ahead log", e);
+            // One an earlier rotation could not wipe.
+            crate::wipe::wipe_file(&retired).map_err(wiped)?;
+            crate::disk::rename(&self.path, &retired).map_err(wiped)?;
+            crate::fault::sync_name(dir, WAL_RETIRED)?;
+            crate::wipe::wipe_file(&retired).map_err(wiped)
         }
 
         /// Replay the log into `mem`, applying every record in append order so
@@ -229,7 +256,8 @@ mod enabled {
             Ok(())
         }
 
-        /// The open log, opening it again after a rotation could not.
+        /// The open log, opened again if a rotation could not or an append
+        /// failed.
         fn wal(&mut self) -> Result<&Wal> {
             if self.wal.is_none() {
                 self.wal = Some(open_wal(&self.path, "reopen write-ahead log")?);

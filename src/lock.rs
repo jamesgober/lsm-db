@@ -28,18 +28,19 @@
 //! operator looking at a held directory. The file is never removed except by
 //! the process-id fallback, so taking the lock never races with a removal.
 
-use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
-#[cfg(all(not(lsm_file_lock), unix))]
+#[cfg(all(not(lsm_file_lock), not(outage), unix))]
 use std::path::PathBuf;
 
+use crate::disk::{File, OpenOptions};
 use crate::error::{Error, Result};
 
 /// Name of the lock file inside the database directory.
 pub(crate) const LOCK_FILE: &str = "LOCK";
 
 /// Context of the error a held directory returns.
+#[cfg(not(outage))]
 const HELD: &str = "lock database directory (another handle has it open)";
 
 /// How long a held lock is tried again before it is reported held. A
@@ -53,7 +54,7 @@ const HELD_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 #[derive(Debug)]
 pub(crate) struct DirLock {
     _file: File,
-    #[cfg(all(not(lsm_file_lock), unix))]
+    #[cfg(all(not(lsm_file_lock), not(outage), unix))]
     path: PathBuf,
 }
 
@@ -81,13 +82,14 @@ impl DirLock {
         };
         Ok(DirLock {
             _file: file,
-            #[cfg(all(not(lsm_file_lock), unix))]
+            #[cfg(all(not(lsm_file_lock), not(outage), unix))]
             path,
         })
     }
 }
 
 /// The error for a directory another handle holds.
+#[cfg(not(outage))]
 fn held() -> Error {
     Error::io(
         HELD,
@@ -99,7 +101,7 @@ fn held() -> Error {
 }
 
 /// Rust 1.89 and later: an advisory lock through the standard library.
-#[cfg(lsm_file_lock)]
+#[cfg(all(lsm_file_lock, not(outage)))]
 #[allow(clippy::incompatible_msrv)]
 fn lock_file(path: &Path) -> Result<File> {
     let mut file = OpenOptions::new()
@@ -120,8 +122,23 @@ fn lock_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// A crash-test build (`--cfg outage`): the file is written as in any other
+/// build and nothing is locked, since a simulated disk has no locks.
+#[cfg(outage)]
+fn lock_file(path: &Path) -> Result<File> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| Error::io("open lock file", e))?;
+    write_pid(&mut file).map_err(|e| Error::io("write lock file", e))?;
+    Ok(file)
+}
+
 /// Windows before Rust 1.89: open the lock file sharing only delete access.
-#[cfg(all(not(lsm_file_lock), windows))]
+#[cfg(all(not(lsm_file_lock), not(outage), windows))]
 fn lock_file(path: &Path) -> Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     /// `ERROR_SHARING_VIOLATION`.
@@ -147,7 +164,7 @@ fn lock_file(path: &Path) -> Result<File> {
 }
 
 /// Unix before Rust 1.89: the lock file names its owner's process id.
-#[cfg(all(not(lsm_file_lock), unix))]
+#[cfg(all(not(lsm_file_lock), not(outage), unix))]
 fn lock_file(path: &Path) -> Result<File> {
     match std::fs::read(path) {
         Ok(bytes) => {
@@ -174,7 +191,7 @@ fn lock_file(path: &Path) -> Result<File> {
 
 /// Whether `pid` names a running process. When that cannot be told, the
 /// answer is yes: the directory stays locked.
-#[cfg(all(not(lsm_file_lock), unix))]
+#[cfg(all(not(lsm_file_lock), not(outage), unix))]
 fn process_is_alive(pid: u32) -> bool {
     if cfg!(target_os = "linux") {
         Path::new("/proc").join(pid.to_string()).exists()
@@ -189,7 +206,7 @@ fn process_is_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(all(not(lsm_file_lock), unix))]
+#[cfg(all(not(lsm_file_lock), not(outage), unix))]
 impl Drop for DirLock {
     fn drop(&mut self) {
         // Only the process-id fallback removes its file, and only while it

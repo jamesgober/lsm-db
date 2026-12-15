@@ -101,6 +101,41 @@ jobs:
         env:
           RUSTFLAGS: "--cfg loom"
 
+  # The engine and its log on a simulated disk, with the power cut at every
+  # point of each workload. A model, not a real disk.
+  crash:
+    name: Crash (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+            cfg: "--cfg outage"
+          - name: Linux, Windows code path
+            os: ubuntu-latest
+            cfg: "--cfg outage --cfg windows_path"
+          - name: macOS
+            os: macos-latest
+            cfg: "--cfg outage"
+          - name: Windows
+            os: windows-latest
+            cfg: "--cfg outage"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Power cuts with the write-ahead log
+        run: cargo test --test crash --all-features
+        env:
+          RUSTFLAGS: "-D warnings ${{ matrix.cfg }}"
+      - name: Power cuts without it
+        run: cargo test --test crash
+        env:
+          RUSTFLAGS: "-D warnings ${{ matrix.cfg }}"
+
   security:
     name: Security (audit + deny)
     runs-on: ubuntu-latest
