@@ -9,7 +9,7 @@
 #╚═══════════════════════════════╝
 [package]
 name    = "lsm-db"
-version = "1.13.1"
+version = "1.13.2"
 
 # Minimum Supported Rust Version (MSRV)
 rust-version = "1.85"

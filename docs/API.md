@@ -187,6 +187,16 @@ directory is changed or removed. A store whose manifest was lost is refused,
 with its runs kept, until [`rebuild_manifest`](#lsmrebuild_manifest) writes
 one again.
 
+A run file that the manifest does not name is removed at open as a leftover.
+When one is whole, every block of the runs the manifest does name is read first
+(since 1.13.2). If one of them is missing or damaged, the unnamed run may be the
+only good copy of the data: the open is refused with
+[`Error::Corruption`](#error--result), nothing is removed, and the error names the
+files and the [steps to recover](#after-a-power-loss). Reading took about 0.2 s per
+GB of runs with the files in the operating system's cache, in a local test; from a
+disk it takes as long as the disk needs to read them. An open that finds no such
+file does not do this.
+
 **Parameters**
 
 - `dir` — the database directory. Anything that is `AsRef<Path>` works: a
@@ -560,10 +570,36 @@ removed oldest first (since 1.13.1), so where the file system keeps removals
 in order, a deleted value does not come back with them; where it does not, one
 can. Check the data after a rebuild.
 
+##### After a power loss
+
+In 1.12.0 to 1.13.0 with `secure_delete`, a power loss could leave a store whose
+manifest names runs that were being wiped. The data is mostly still there, in a run
+that the manifest does not name. To get it back:
+
+1. Copy the whole directory, before any build older than 1.13.2 opens it: that open
+   can remove the good run. Work on the copy.
+2. Open the copy. The error names the damaged files. Move them out.
+3. Call `rebuild_manifest`, open the copy again, and read all of it.
+4. Check that the data is complete before the copy replaces anything.
+
+The last step matters because the files do not say where the unnamed run came from.
+Left by a compaction, it has everything the damaged runs had. Left by a flush that
+failed, it has only the writes of that flush, and what was in the damaged runs is
+missing from the copy. Keep the original.
+
+The steps were run on 65 damaged stores that simulated power cuts left of 1.12.1 on
+ext4 and XFS, and brought every flushed write back. In all of them a run was
+damaged at its start or its end. A run damaged only in the middle was tested on a
+store built by hand.
+
+While every file the manifest names is still there, `rebuild_manifest` returns
+`InvalidInput`, so move the damaged files out first.
+
 **Errors:** `InvalidInput` if the manifest reads and all its runs exist
 (nothing to rebuild; a rebuild would bring back runs it dropped);
-`Corruption` if a run fails its checks, in which case nothing is written; `Io`
-otherwise, including when the directory is open in another handle.
+`Corruption` if a run fails its checks, in which case nothing is written and the
+error names the file (since 1.13.2); `Io` otherwise, including when the directory is
+open in another handle.
 
 ```rust
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1430,7 +1466,8 @@ run to a temporary file, `fsync`s it, atomically renames it into place, and
 records it in the manifest — also written atomically. Compaction installs its
 merged run the same way. The manifest is the source of truth for the live run
 set, so a crash mid-flush or mid-compaction recovers cleanly: on open, temporary
-files and run files the manifest does not name are reclaimed as orphans. A
+files and run files the manifest does not name are reclaimed as orphans (a whole
+run only after every run the manifest names has been read, since 1.13.2). A
 flush or compaction makes the manifest's new name durable before it returns or
 removes anything: on Unix by syncing the directory, on Windows (since 1.13.1) by
 flushing the renamed file. The byte-level format is frozen for 1.x and specified in

@@ -18,6 +18,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.13.2] - 2026-12-16
+
+An open no longer removes a run that may be the only good copy of the data. No API or format change.
+
+### Fixed
+
+- **An open could remove the good copy of the data from a store that a power loss had damaged.** In 1.12.0 to 1.13.0 with `secure_delete`, a power loss could leave an older manifest whose runs were being wiped, with the compaction's finished output beside them and named by nothing. If a run had been wiped only in the middle, the open succeeded, removed that output as a leftover, and reads then failed. Now, when an open finds a whole run that the manifest does not name, it first reads every block of the runs the manifest does name. If one is missing or damaged, the open is refused and nothing is removed.
+- A refused open no longer replaces a bloom filter that fails its checks. Filters are replaced after every file the manifest names has been accepted.
+
+### Changed
+
+- The error of such an open names the damaged files and the steps to recover. The steps are in the docs of `Lsm::rebuild_manifest`. If a power loss hit a store that ran 1.12.0 to 1.13.0 with `secure_delete`, copy its directory before any build older than 1.13.2 opens it.
+- `Lsm::rebuild_manifest` names the run it stops at.
+
+The extra read happens only when a whole run the manifest does not name is there. It took about 0.2 s per GB of runs with the files in the operating system's cache, in a local test. Any other open costs what it did.
+
+---
+
 ## [1.13.1] - 2026-12-15
 
 **If you use `secure_delete(true)`, update from 1.12.0, 1.12.1 or 1.13.0.** A power loss could cost you data in two ways:
@@ -774,7 +792,8 @@ Initial scaffold and repository bootstrap. No lsm-db logic yet &mdash; this rele
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.13.1...HEAD
+[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.13.2...HEAD
+[1.13.2]: https://github.com/jamesgober/lsm-db/compare/v1.13.1...v1.13.2
 [1.13.1]: https://github.com/jamesgober/lsm-db/compare/v1.13.0...v1.13.1
 [1.13.0]: https://github.com/jamesgober/lsm-db/compare/v1.12.1...v1.13.0
 [1.12.1]: https://github.com/jamesgober/lsm-db/compare/v1.12.0...v1.12.1

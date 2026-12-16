@@ -82,6 +82,50 @@ fn value_files_in(dir: &Path) -> Result<Vec<u64>> {
     Ok(seqs)
 }
 
+/// Whether `dir` holds a run file that is not in `live` and is whole: its
+/// header, footer, and index are right.
+fn has_whole_orphan(dir: &Path, live: &HashSet<&str>) -> Result<bool> {
+    for entry in fs::read_dir(dir).map_err(|e| Error::io("scan database directory", e))? {
+        let entry = entry.map_err(|e| Error::io("read directory entry", e))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if manifest::seq_of(&name).is_some()
+            && !live.contains(&*name)
+            && SsTable::open_with(&entry.path(), true).is_ok()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The refusal of a store whose named runs are `broken` while another run
+/// file may hold the same data.
+fn recoverable(broken: &[(&str, Error)]) -> Error {
+    let names: Vec<&str> = broken.iter().map(|&(name, _)| name).collect();
+    Error::corruption(kept(format!(
+        "{} missing or damaged, and the directory holds a run file that the manifest does not \
+         name and that may have the same data; nothing was removed. To recover, copy the \
+         directory, move the damaged files out of the copy, and run Lsm::rebuild_manifest on it. \
+         Keep the original, and check that the copy is complete before replacing anything",
+        names.join(", ")
+    )))
+}
+
+/// `text` for the rest of the process: the reason of a corruption error is a
+/// `&'static str`. Each text is kept once, so an open tried again and again
+/// keeps one.
+fn kept(text: String) -> &'static str {
+    static TEXTS: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let mut texts = TEXTS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(text) = texts.get(text.as_str()) {
+        return text;
+    }
+    let text: &'static str = Box::leak(text.into_boxed_str());
+    let _ = texts.insert(text);
+    text
+}
+
 /// Open the value files `metas` names in `dir`, checking each against the
 /// size the manifest records.
 fn open_values(
@@ -296,7 +340,11 @@ impl Lsm {
     ///
     /// The run set recorded in the manifest is reopened, so flushed data is
     /// visible immediately. Temporary files and run files orphaned by a crash
-    /// mid-flush or mid-compaction are reclaimed.
+    /// mid-flush or mid-compaction are reclaimed. Before a whole run that the
+    /// manifest does not name is removed, every block of the runs it does name
+    /// is read (since 1.13.2); if one is damaged the open is refused and
+    /// nothing is removed. The error then names the files and the steps of
+    /// [`rebuild_manifest`](Lsm::rebuild_manifest).
     ///
     /// The handle holds the directory: a `LOCK` file in it is locked until the
     /// handle is dropped or [`close`](Lsm::close)d, and a second open of the
@@ -405,43 +453,47 @@ impl Lsm {
         };
         let paged_index = config.cache_index_enabled() && cache.capacity() > 0;
 
-        // Open the live runs in recency order, attaching each run's bloom filter
-        // from its sidecar (a no-op without the `bloom` feature, and a tolerated
-        // miss if a sidecar is absent — the run is simply consulted directly) and
-        // the shared block cache.
-        let mut runs = Vec::with_capacity(run_names.len());
+        // Open the live runs in recency order. One that is missing or fails its
+        // checks refuses the open, below: what to say about it depends on what
+        // else is in the directory.
+        let mut tables = Vec::with_capacity(run_names.len());
+        let mut broken: Vec<(&str, Error)> = Vec::new();
         for name in &run_names {
-            let path = dir.join(name);
-            let mut table = match SsTable::open_with(&path, paged_index) {
-                Ok(table) => table,
+            match SsTable::open_with(&dir.join(name), paged_index) {
+                Ok(table) => tables.push((name.as_str(), table)),
                 Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(Error::corruption("manifest references a missing run"));
+                    broken.push((name, Error::corruption("manifest references a missing run")));
                 }
+                Err(err @ Error::Corruption { .. }) => broken.push((name, err)),
                 Err(err) => return Err(err),
-            };
-            // A filter that fails its checks, or answers "absent" for a key
-            // the run's index names (a sidecar hashed another way), is
-            // dropped and rebuilt from the run.
-            let filter = match RunFilter::load(&path)? {
-                bloom::Sidecar::Loaded(filter) if table.filter_covers_index(&filter) => {
-                    Some(filter)
+            }
+        }
+
+        // A whole run that the manifest does not name is mostly a leftover.
+        // After a power loss it can also be the output of a compaction whose
+        // manifest is gone, while the runs it replaced, which this manifest
+        // names, were being wiped: the only good copy. So it goes only once
+        // every block of every named run has been read and is right. A run
+        // cut short is no copy of anything, and what a stopped compaction
+        // leaves is a temporary file: neither costs anything here.
+        //
+        // The value files are not read: a compaction's leftovers are wiped
+        // run by run and the value files after them, each one synced, so a
+        // wiped value file comes with a wiped or missing run.
+        if has_whole_orphan(&dir, &live)? {
+            for (name, table) in &tables {
+                match table.verify() {
+                    Ok(()) => {}
+                    Err(err @ Error::Corruption { .. }) => broken.push((name, err)),
+                    Err(err) => return Err(err),
                 }
-                bloom::Sidecar::Loaded(_) | bloom::Sidecar::Rejected => {
-                    let _ = fs::remove_file(bloom::sidecar_path(&path));
-                    let rebuilt = table.rebuild_filter();
-                    if let Some(filter) = &rebuilt {
-                        // A sidecar that cannot be written is rebuilt again
-                        // at the next open; the filter in memory serves now.
-                        let _ = filter.write_sidecar(&path);
-                    }
-                    rebuilt
-                }
-                bloom::Sidecar::Absent => None,
-            };
-            table.attach_filter(filter);
-            table.attach_cache(Arc::clone(&cache));
-            table.attach_graveyard(graveyard.clone());
-            runs.push(Arc::new(table));
+            }
+            if !broken.is_empty() {
+                return Err(recoverable(&broken));
+            }
+        }
+        if let Some((_, err)) = broken.into_iter().next() {
+            return Err(err);
         }
 
         // The value files. A version 1 manifest with value files beside it
@@ -467,9 +519,41 @@ impl Lsm {
             Manifest::store(&dir, manifest_seq, &run_names, Some(&value_metas))?;
         }
 
+        // Every file the manifest names is accepted. Attach each run's bloom
+        // filter from its sidecar (a no-op without the `bloom` feature, and a
+        // tolerated miss if a sidecar is absent: the run is then simply
+        // consulted directly) and the shared block cache.
+        let mut runs = Vec::with_capacity(tables.len());
+        for (name, mut table) in tables {
+            let path = dir.join(name);
+            // A filter that fails its checks, or answers "absent" for a key
+            // the run's index names (a sidecar hashed another way), is
+            // dropped and rebuilt from the run.
+            let filter = match RunFilter::load(&path)? {
+                bloom::Sidecar::Loaded(filter) if table.filter_covers_index(&filter) => {
+                    Some(filter)
+                }
+                bloom::Sidecar::Loaded(_) | bloom::Sidecar::Rejected => {
+                    let _ = fs::remove_file(bloom::sidecar_path(&path));
+                    let rebuilt = table.rebuild_filter();
+                    if let Some(filter) = &rebuilt {
+                        // A sidecar that cannot be written is rebuilt again
+                        // at the next open; the filter in memory serves now.
+                        let _ = filter.write_sidecar(&path);
+                    }
+                    rebuilt
+                }
+                bloom::Sidecar::Absent => None,
+            };
+            table.attach_filter(filter);
+            table.attach_cache(Arc::clone(&cache));
+            table.attach_graveyard(graveyard.clone());
+            runs.push(Arc::new(table));
+        }
+
         // Reclaim orphans (temporaries and runs no longer in the manifest) and
         // make sure the next sequence number is past every file on disk. The
-        // manifest was read and every run it names opened, so a run file it
+        // manifest was read and every run it names accepted, so a run file it
         // does not name is not live.
         let mut next_seq = manifest_seq;
         let mut orphans = Vec::new();
@@ -614,13 +698,42 @@ impl Lsm {
     /// keeps removals in order, a deleted value does not come back with them;
     /// where it does not, one can. Check the data after a rebuild.
     ///
+    /// # After a power loss
+    ///
+    /// In 1.12.0 to 1.13.0 with
+    /// [`secure_delete`](crate::LsmConfig::secure_delete), a power loss could
+    /// leave a store whose manifest names runs that were being wiped. The data
+    /// is mostly still there, in a run that the manifest does not name. To
+    /// get it back:
+    ///
+    /// 1. Copy the whole directory, before any build older than 1.13.2 opens
+    ///    it: that open can remove the good run. Work on the copy.
+    /// 2. Open the copy. The error names the damaged files. Move them out.
+    /// 3. Call this function, open the copy again, and read all of it.
+    /// 4. Check that the data is complete before the copy replaces anything.
+    ///
+    /// The last step matters because the files do not say where the unnamed
+    /// run came from. Left by a compaction, it has everything the damaged runs
+    /// had. Left by a flush that failed, it has only the writes of that flush,
+    /// and what was in the damaged runs is missing from the copy. Keep the
+    /// original.
+    ///
+    /// The steps were run on 65 damaged stores that simulated power cuts left
+    /// of 1.12.1 on ext4 and XFS, and brought every flushed write back.
+    /// In all of them a run was damaged at its start or its end. A run damaged
+    /// only in the middle was tested on a store built by hand.
+    ///
+    /// On a copy that still has every file the manifest names, this function
+    /// returns `InvalidInput`: move the damaged files out first.
+    ///
     /// # Errors
     ///
     /// - [`Error::InvalidInput`] if `dir` has a manifest that reads and whose
     ///   runs all exist: there is nothing to rebuild, and a rebuild would
     ///   bring back run files that the manifest dropped.
-    /// - [`Error::Corruption`] if a run file fails its checks. Nothing is
-    ///   written, so the file can be moved aside and the rebuild run again.
+    /// - [`Error::Corruption`] if a run file fails its checks; the error names
+    ///   it (since 1.13.2). Nothing is written, so the file can be moved aside
+    ///   and the rebuild run again.
     /// - [`Error::Io`] if the directory or an existing manifest cannot be read
     ///   (an unreadable manifest is not replaced) or the new manifest cannot be
     ///   written, and the error [`open`](Lsm::open) returns when another
@@ -708,7 +821,13 @@ impl Lsm {
         for name in &names {
             // The footer and index checks every open makes; each block is
             // checked when it is read.
-            let _ = SsTable::open_with(&dir.join(name), true)?;
+            let _ = SsTable::open_with(&dir.join(name), true).map_err(|err| match err {
+                Error::Corruption { reason } => Error::corruption(kept(format!(
+                    "{name}: {reason}; nothing was written. Move the file out of the directory \
+                     and run the rebuild again"
+                ))),
+                other => other,
+            })?;
         }
         // Value files are checked the same way, and named again with every
         // byte counted live; the next compaction counts what is.
