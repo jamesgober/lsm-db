@@ -540,6 +540,42 @@ impl SsTable {
         decode_block(&self.read_checked(handle)?)
     }
 
+    /// Read every data block and check it against the index, without keeping
+    /// any. Blocks that lie side by side are read together.
+    pub(crate) fn verify(&self) -> Result<()> {
+        /// Bytes read at a time, unless one block is longer.
+        const SPAN: u64 = 1 << 20;
+        let mut buf = Vec::new();
+        let mut next = 0;
+        while next < self.block_count() {
+            let handles = self.handles_at(next, false)?;
+            let first = handle_of(&handles, next)?;
+            let start = first.offset;
+            let mut end = start;
+            let mut last = next;
+            while let Some(handle) = handles.get(last) {
+                let reach = handle.offset + u64::from(handle.len);
+                if handle.offset != end || (last > next && reach - start > SPAN) {
+                    break;
+                }
+                end = reach;
+                last += 1;
+            }
+            buf.resize(usize_of(end - start)?, 0);
+            pread_exact(&self.file, &mut buf, start)
+                .map_err(|e| Error::io("read data block", e))?;
+            for i in next..last {
+                let handle = handle_of(&handles, i)?;
+                let from = usize_of(handle.offset - start)?;
+                if crc32c(&buf[from..from + handle.len as usize]) != handle.crc {
+                    return Err(Error::corruption("data block checksum mismatch"));
+                }
+            }
+            next = last;
+        }
+        Ok(())
+    }
+
     /// The raw positioned read of the block `handle` names, its checksum
     /// verified.
     fn read_checked(&self, handle: &BlockHandle) -> Result<Vec<u8>> {
