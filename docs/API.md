@@ -174,7 +174,9 @@ Open the database in `dir`, creating the directory if it does not exist, using
 the [default configuration](#lsmconfig). Any sorted run left by a previous
 session is reopened, so flushed data is visible immediately. A leftover
 temporary file from a flush interrupted by a crash is discarded — the previous
-run remains authoritative.
+run remains authoritative. On Unix every open also syncs the directory that
+holds the store's own name (since 1.13.1), so a power loss does not take a new
+store's directory with it.
 
 The handle holds the directory (since 1.4): a `LOCK` file in it is locked
 until the handle is dropped or closed, and a second open of the directory, in
@@ -553,7 +555,10 @@ manifest names them too. A compaction's leftover output only repeats its
 inputs. A failed flush's leftover run holds writes the engine kept in memory
 and wrote again later, so it is older than that later run; but a key in it
 that was deleted afterwards and then dropped by a compaction reads back.
-Check the data after a rebuild.
+A power loss can also leave some of the runs a compaction replaced. They are
+removed oldest first (since 1.13.1), so where the file system keeps removals
+in order, a deleted value does not come back with them; where it does not, one
+can. Check the data after a rebuild.
 
 **Errors:** `InvalidInput` if the manifest reads and all its runs exist
 (nothing to rebuild; a rebuild would bring back runs it dropped);
@@ -784,7 +789,7 @@ Tier-2 tuning parameters, passed to [`Lsm::open_with`](#lsmopen_with). Build wit
 | `.block_cache_capacity_bytes(&self) -> usize` | Read the block-cache capacity: the shared cache's when one is named. |
 | `.cache_index(on: bool) -> LsmConfig` | Since 1.11. Hold each run's block index in the block cache, in partitions of 64 handles, with a top level in memory, instead of whole for the run's life. Off by default; ignored with a zero-capacity cache. Consumes and returns `self`. |
 | `.cache_index_enabled(&self) -> bool` | Since 1.11. Whether `.cache_index` is on. |
-| `.secure_delete(on: bool) -> LsmConfig` | Since 1.12. Overwrite every file the store removes with zeros, and sync it, before unlinking it: replaced runs and their sidecars, failed outputs, orphans at open, and the `durability` log after a flush. Off by default. A compaction then writes about twice as much. Consumes and returns `self`. |
+| `.secure_delete(on: bool) -> LsmConfig` | Since 1.12. Overwrite every file the store removes with zeros, and sync it, before unlinking it: replaced runs and their sidecars, failed outputs, orphans at open, and the `durability` log after a flush (renamed to `wal.log.tmp` first, since 1.13.1). Off by default. A compaction then writes about twice as much. Consumes and returns `self`. |
 | `.secure_delete_enabled(&self) -> bool` | Since 1.12. Whether `.secure_delete` is on. |
 | `.value_separation(min_bytes: usize) -> LsmConfig` | Since 1.13. Keep each value of at least `min_bytes` in a value file, with a pointer in the run. Off by default; `0` is taken as `1`. Opting in is one way for the store. See [Value separation](#value-separation). Consumes and returns `self`. |
 | `.value_separation_bytes(&self) -> Option<usize>` | Since 1.13. The threshold, or `None` when values stay in the runs. |
@@ -1425,8 +1430,10 @@ run to a temporary file, `fsync`s it, atomically renames it into place, and
 records it in the manifest — also written atomically. Compaction installs its
 merged run the same way. The manifest is the source of truth for the live run
 set, so a crash mid-flush or mid-compaction recovers cleanly: on open, temporary
-files and run files the manifest does not name are reclaimed as orphans. The
-byte-level format is frozen for 1.x and specified in
+files and run files the manifest does not name are reclaimed as orphans. A
+flush or compaction makes the manifest's new name durable before it returns or
+removes anything: on Unix by syncing the directory, on Windows (since 1.13.1) by
+flushing the renamed file. The byte-level format is frozen for 1.x and specified in
 [`docs/SSTABLE_FORMAT.md`](./SSTABLE_FORMAT.md).
 
 ### Crash-safe writes (`durability` feature)
@@ -1480,6 +1487,18 @@ assert_eq!(db.get(b"k")?, Some(b"v".to_vec()));
 The durable write path is currently serial — each write holds the engine lock
 across its `fsync` — so it trades throughput for the guarantee; batched group
 commit is a later optimisation.
+
+### What is tested
+
+`tests/crash.rs` runs the engine and its log on the simulated disk of the
+[`outage`](https://github.com/jamesgober/outage) crash-test kit and cuts the
+power at every point of each workload: flushes, background and explicit
+compaction, secure deletion, value separation and value-file rewrites, a rebuilt
+manifest, failed writes, syncs, renames, and removals, and a second cut while the
+open is recovering. With `durability` every acknowledged write must be there;
+without it, every write a `flush`, `compact`, or `close` covered. The disk is a
+model with written rules, not a real one, and where a point has many possible
+states a sample of them is checked. A normal build does not contain any of it.
 
 ### Bloom-filtered reads (`bloom` feature)
 

@@ -132,12 +132,12 @@ mod disabled {
 
 #[cfg(feature = "bloom")]
 mod enabled {
-    use std::fs;
     use std::path::Path;
 
     use bloom_lib::BloomFilter;
 
     use super::{Sidecar, sidecar_path, sidecar_tmp_path};
+    use crate::disk as fs;
     use crate::error::{Error, Result};
 
     /// Target false-positive rate for a run filter. 1% keeps the filter small

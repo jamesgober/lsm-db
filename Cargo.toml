@@ -9,7 +9,7 @@
 #╚═══════════════════════════════╝
 [package]
 name    = "lsm-db"
-version = "1.13.0"
+version = "1.13.1"
 
 # Minimum Supported Rust Version (MSRV)
 rust-version = "1.85"
@@ -62,7 +62,7 @@ path = "src/lib.rs"
 # model checks; it is declared here to satisfy the `unexpected_cfgs` lint under
 # `-D warnings`.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(outage)', 'cfg(windows_path)'] }
 
 
 # FEATURE FLAGS
@@ -96,7 +96,7 @@ error-forge = { version = "1.1", optional = true, default-features = false }
 
 # First-party primitives, each behind its own additive feature flag: durability
 # (0.4) and bloom (0.5). Optional so the default build pulls neither.
-wal-db    = { version = "1.4", optional = true, default-features = false }
+wal-db    = { version = "1.8.1", optional = true, default-features = false }
 # `serde` so a built filter can be persisted to / loaded from its sidecar; the
 # default hasher is fixed-seed, so a reloaded filter answers identically.
 # 1.1: hashing fixed little-endian with 64-bit lengths on every target (1.0
@@ -128,6 +128,16 @@ redb      = "2"
 
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"
+
+# `outage` is a build-time cfg (`RUSTFLAGS="--cfg outage"`), not a feature: the
+# engine then makes its file system calls through the crash-test kit's
+# `outage::fs`, which serves the paths of a simulated disk and passes every
+# other path to `std::fs`. `wal-db` does the same under the same cfg, so the
+# store and its log share one disk. For the crash tests in `tests/crash.rs`.
+# Never pulled into a normal build. `--cfg windows_path` as well builds the
+# Windows code path (no directory is flushed there) on a Unix host.
+[target.'cfg(outage)'.dependencies]
+outage = "0.9"
 
 
 # EXAMPLES
