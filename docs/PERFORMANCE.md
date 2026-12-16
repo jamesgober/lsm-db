@@ -31,6 +31,7 @@ cargo bench --bench lsm_bench --features bloom         # with bloom filters
 cargo bench --bench comparison                         # vs sled and redb
 cargo bench --bench crc                                # CRC32C, std build
 cargo bench --bench value_separation                   # value separation A/B
+cargo bench --bench key_reads                          # reads of keys alone
 cargo bench --bench crc --no-default-features --features alloc   # no_std table path
 RUSTFLAGS="-C target-feature=+sse4.2" cargo bench --bench crc --no-default-features --features alloc
 ```
@@ -60,6 +61,45 @@ the figures here measure the costs that grow with a store:
   `scan_limit(range, n)` holds at most `n` pairs and reads only the blocks they
   come from: 10 pairs of a 1,000,000-key store take about 8 µs, against about
   240 ms for `scan` of the whole store (`benches/scan_range.rs`).
+
+---
+
+## Reads of keys alone
+
+Since 1.14, `contains` answers whether a key has a value and `scan_keys` lists a
+range's keys. Neither reads a value file. `benches/key_reads.rs` runs each next to
+the call it replaces, on the same store, in one process:
+
+- 100,000 keys with 64 B values, 2,000 with 16 KiB, and 400 with 256 KiB, each store
+  compacted to one run; separated values use a threshold of 8 KiB;
+- `get` and `contains` over the same 1,000 lookups, `scan` and `scan_keys` over the
+  same ranges of 200 keys;
+- nine batches of each call, alternating. A figure is the mean of a batch, and the
+  table has the median batch with the lowest and highest beside it.
+
+Taken on GitHub's `ubuntu-latest` runner, Rust stable, 2026-12-16. The files are in
+the operating system's cache, so a value read from a disk costs more than here.
+
+| values | with the value | key alone | ratio |
+|---|---|---|---|
+| 64 B, in runs: `get`, `contains` | 0.51 us (0.51 to 0.64) | 0.48 us (0.48 to 0.49) | 1.1x |
+| 64 B, in runs: `scan`, `scan_keys` | 42.15 us (41.47 to 43.30) | 30.20 us (29.33 to 31.17) | 1.4x |
+| 16 KiB, in runs: `get`, `contains` | 3.36 us (2.79 to 4.86) | 3.08 us (2.38 to 4.72) | 1.1x |
+| 16 KiB, in runs: `scan`, `scan_keys` | 926.59 us (915.13 to 950.37) | 760.10 us (745.84 to 762.73) | 1.2x |
+| 16 KiB, separated: `get`, `contains` | 3.65 us (3.57 to 3.88) | 0.34 us (0.33 to 0.37) | 10.6x |
+| 16 KiB, separated: `scan`, `scan_keys` | 714.16 us (708.32 to 728.71) | 27.06 us (26.91 to 46.56) | 26.4x |
+| 256 KiB, in runs: `get`, `contains` | 41.17 us (40.49 to 45.01) | 33.84 us (33.56 to 38.16) | 1.2x |
+| 256 KiB, in runs: `scan`, `scan_keys` | 34318.08 us (33770.16 to 34564.58) | 6852.50 us (6774.31 to 6907.81) | 5.0x |
+| 256 KiB, separated: `get`, `contains` | 41.19 us (40.95 to 41.87) | 0.30 us (0.29 to 0.30) | 139.4x |
+| 256 KiB, separated: `scan`, `scan_keys` | 33972.80 us (33889.91 to 34480.84) | 28.08 us (27.34 to 31.06) | 1209.7x |
+
+What the numbers show:
+
+- **Separated values are where the gain is.** The cost of a key no longer depends on
+  how large its value is.
+- **A value kept in a run still costs its block.** The block is read and checked to
+  reach the key, so `contains` gains little there, and `scan_keys` gains the copies
+  and the memory that `scan` spends on the values.
 
 ---
 

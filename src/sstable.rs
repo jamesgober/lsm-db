@@ -429,23 +429,34 @@ impl SsTable {
     /// window (see [`BlockCache::admit`](crate::cache::BlockCache::admit)), so
     /// a walk over many blocks read once does not pay for decoding them all.
     pub(crate) fn lookup(&self, key: &[u8]) -> Result<Option<Record>> {
+        self.lookup_with(key, |entry| Record::from(entry))
+    }
+
+    /// Whether the run holds `key` live, or deleted, or not at all: the same
+    /// search as [`lookup`](Self::lookup), without copying the value.
+    pub(crate) fn lookup_live(&self, key: &[u8]) -> Result<Option<bool>> {
+        self.lookup_with(key, |entry| !matches!(entry, Stored::Tombstone))
+    }
+
+    /// What `take` makes of the entry of `key`, if the run has one.
+    fn lookup_with<T>(&self, key: &[u8], take: impl Fn(Stored<'_>) -> T) -> Result<Option<T>> {
         let Some((block_idx, handles)) = self.find_block(key)? else {
             return Ok(None);
         };
         let handle = handle_of(&handles, block_idx)?;
         let Some(cache) = &self.cache else {
-            return search_in_place(&self.read_checked(handle)?, key);
+            return search_in_place(&self.read_checked(handle)?, key, take);
         };
         let cache_key = BlockKey::data(self.run_id, block_idx as u32);
         if let Some(block) = cache.get(cache_key) {
-            return Ok(search_decoded(&block, key));
+            return Ok(search_decoded(&block, key, take));
         }
         let bytes = self.read_checked(handle)?;
         if !cache.admit(cache_key) {
-            return search_in_place(&bytes, key);
+            return search_in_place(&bytes, key, take);
         }
         let block = Arc::new(decode_block(&bytes)?);
-        let found = search_decoded(&block, key);
+        let found = search_decoded(&block, key, take);
         let charge = crate::cache::charge_of(&block);
         cache.insert(cache_key, block, charge);
         Ok(found)
@@ -536,8 +547,8 @@ impl SsTable {
     /// Read and decode the data block `handle` names, verifying its
     /// checksum. This is the uncached read; the sequential cursor uses it
     /// directly so a scan or compaction does not pollute the cache.
-    fn read_block(&self, handle: &BlockHandle) -> Result<DecodedBlock> {
-        decode_block(&self.read_checked(handle)?)
+    fn read_block(&self, handle: &BlockHandle, values: Values) -> Result<DecodedBlock> {
+        decode_block_for(&self.read_checked(handle)?, values)
     }
 
     /// Read every data block and check it against the index, without keeping
@@ -592,7 +603,7 @@ impl SsTable {
 
     /// A cursor over every entry in the run, in ascending key order.
     pub(crate) fn cursor(&self) -> RunCursor<'_> {
-        RunCursor::new(self)
+        RunCursor::new(self, Values::Kept)
     }
 
     /// A cursor that starts at the first block that can hold a key at or
@@ -603,9 +614,10 @@ impl SsTable {
     /// uncached, so a long scan does not push hot blocks out. An entry equal
     /// to an excluded `start` still comes out; the caller skips it. Without a
     /// cache, the first block is read when the cursor is first used, and its
-    /// entries below `start` come out first.
-    pub(crate) fn cursor_from(&self, start: Bound<&[u8]>) -> RunCursor<'_> {
-        let mut cursor = RunCursor::new(self);
+    /// entries below `start` come out first. With [`Values::Skipped`] each
+    /// value a block holds comes out empty.
+    pub(crate) fn cursor_from(&self, start: Bound<&[u8]>, values: Values) -> RunCursor<'_> {
+        let mut cursor = RunCursor::new(self, values);
         let key = match start {
             Bound::Included(key) | Bound::Excluded(key) => Some(key),
             Bound::Unbounded => None,
@@ -632,7 +644,7 @@ impl SsTable {
             return cursor;
         };
         let block = self
-            .first_block(cache, first, cursor.handles.as_ref())
+            .first_block(cache, first, cursor.handles.as_ref(), values)
             .and_then(|block| {
                 cursor.check_block(block.as_ref())?;
                 Ok(block)
@@ -643,7 +655,7 @@ impl SsTable {
                     block.as_ref().partition_point(|(k, _)| k.as_slice() < key)
                 });
                 cursor.block = match block {
-                    FirstBlock::Shared(block) => Entries::Shared(block, at),
+                    FirstBlock::Shared(block) => Entries::Shared(block, at, values),
                     FirstBlock::Read(mut entries) => {
                         drop(entries.drain(..at));
                         Entries::Owned(entries.into_iter())
@@ -663,6 +675,7 @@ impl SsTable {
         cache: &BlockCache,
         i: usize,
         handles: Option<&Handles<'_>>,
+        values: Values,
     ) -> Result<FirstBlock> {
         let cache_key = BlockKey::data(self.run_id, i as u32);
         if let Some(block) = cache.get(cache_key) {
@@ -672,11 +685,11 @@ impl SsTable {
             .and_then(|handles| handles.get(i))
             .ok_or_else(|| Error::corruption("block outside the run's index"))?;
         let bytes = self.read_checked(handle)?;
-        let block = decode_block(&bytes)?;
         if !cache.admit(cache_key) {
-            return Ok(FirstBlock::Read(block));
+            return Ok(FirstBlock::Read(decode_block_for(&bytes, values)?));
         }
-        let block = Arc::new(block);
+        // The cache serves every kind of read, so what it holds is whole.
+        let block = Arc::new(decode_block(&bytes)?);
         let charge = crate::cache::charge_of(&block);
         cache.insert(cache_key, Arc::clone(&block), charge);
         Ok(FirstBlock::Shared(block))
@@ -732,17 +745,29 @@ enum Entries {
     Owned(std::vec::IntoIter<(Vec<u8>, Record)>),
     /// A block the cache holds, from the entry at the index on; each entry
     /// taken is copied out.
-    Shared(Arc<DecodedBlock>, usize),
+    Shared(Arc<DecodedBlock>, usize, Values),
+}
+
+/// Whether a read wants the values its runs hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Values {
+    Kept,
+    /// Only the keys: a value is not copied, and reads as empty.
+    Skipped,
 }
 
 impl Entries {
     fn next(&mut self) -> Option<(Vec<u8>, Record)> {
         match self {
             Entries::Owned(entries) => entries.next(),
-            Entries::Shared(block, at) => {
-                let entry = block.get(*at)?.clone();
+            Entries::Shared(block, at, values) => {
+                let (key, record) = block.get(*at)?;
                 *at += 1;
-                Some(entry)
+                let record = match values {
+                    Values::Kept => record.clone(),
+                    Values::Skipped => Record::without_value(record.as_stored()),
+                };
+                Some((key.clone(), record))
             }
         }
     }
@@ -763,10 +788,11 @@ pub(crate) struct RunCursor<'a> {
     block: Entries,
     peeked: Option<(Vec<u8>, Record)>,
     error: Option<Error>,
+    values: Values,
 }
 
 impl<'a> RunCursor<'a> {
-    fn new(table: &'a SsTable) -> Self {
+    fn new(table: &'a SsTable, values: Values) -> Self {
         RunCursor {
             table,
             handles: None,
@@ -774,6 +800,7 @@ impl<'a> RunCursor<'a> {
             block: Entries::Owned(Vec::new().into_iter()),
             peeked: None,
             error: None,
+            values,
         }
     }
 
@@ -805,7 +832,7 @@ impl<'a> RunCursor<'a> {
                 }
             }
             let read = handle_of(self.handles.as_ref(), self.next_block)
-                .and_then(|handle| self.table.read_block(handle))
+                .and_then(|handle| self.table.read_block(handle, self.values))
                 .and_then(|entries| {
                     self.check_block(&entries)?;
                     Ok(entries)
@@ -1079,24 +1106,33 @@ fn handle_of<'h>(handles: impl Into<Option<&'h Handles<'h>>>, i: usize) -> Resul
         .ok_or_else(|| Error::corruption("block outside the run's index"))
 }
 
-/// The record of `key` in a decoded block.
-fn search_decoded(block: &DecodedBlock, key: &[u8]) -> Option<Record> {
+/// What `take` makes of the record of `key` in a decoded block.
+fn search_decoded<T>(
+    block: &DecodedBlock,
+    key: &[u8],
+    take: impl Fn(Stored<'_>) -> T,
+) -> Option<T> {
     block
         .iter()
         .find(|(k, _)| k.as_slice() == key)
-        .map(|(_, r)| r.clone())
+        .map(|(_, r)| take(r.as_stored()))
 }
 
-/// The record of `key` in the checked data block `bytes`, parsed in place up
-/// to the first key at or past it: nothing is copied but the record found.
+/// What `take` makes of the record of `key` in the checked data block
+/// `bytes`, parsed in place up to the first key at or past it: nothing is
+/// copied but what `take` copies.
 /// Bounds and key order are validated as far as the parse goes, as
 /// [`decode_block`] validates them for the whole block.
-fn search_in_place(bytes: &[u8], key: &[u8]) -> Result<Option<Record>> {
+fn search_in_place<T>(
+    bytes: &[u8],
+    key: &[u8],
+    take: impl Fn(Stored<'_>) -> T,
+) -> Result<Option<T>> {
     for item in BlockEntries::new(bytes) {
         let (k, entry) = item?;
         match k.cmp(key) {
             std::cmp::Ordering::Less => {}
-            std::cmp::Ordering::Equal => return Ok(Some(Record::from(entry))),
+            std::cmp::Ordering::Equal => return Ok(Some(take(entry))),
             std::cmp::Ordering::Greater => return Ok(None),
         }
     }
@@ -1105,10 +1141,19 @@ fn search_in_place(bytes: &[u8], key: &[u8]) -> Result<Option<Record>> {
 
 /// Decode a data block into its entries, validating bounds and ordering.
 fn decode_block(bytes: &[u8]) -> Result<DecodedBlock> {
+    decode_block_for(bytes, Values::Kept)
+}
+
+/// [`decode_block`] for a read that may not want the values.
+fn decode_block_for(bytes: &[u8], values: Values) -> Result<DecodedBlock> {
     let mut entries = Vec::new();
     for item in BlockEntries::new(bytes) {
         let (key, entry) = item?;
-        entries.push((key.to_vec(), Record::from(entry)));
+        let record = match values {
+            Values::Kept => Record::from(entry),
+            Values::Skipped => Record::without_value(entry),
+        };
+        entries.push((key.to_vec(), record));
     }
     Ok(entries)
 }
@@ -1213,8 +1258,8 @@ mod tests {
             }
             for probe in probes {
                 assert_eq!(
-                    search_in_place(&bytes, &probe).unwrap(),
-                    search_decoded(&block, &probe),
+                    search_in_place(&bytes, &probe, |e| Record::from(e)).unwrap(),
+                    search_decoded(&block, &probe, |e| Record::from(e)),
                     "{probe:?}"
                 );
             }
@@ -1235,11 +1280,14 @@ mod tests {
         }
         assert!(decode_block(&bytes).is_err());
         // Stops at "b", before the bad pair.
-        assert_eq!(search_in_place(&bytes, b"a").unwrap(), None);
-        // Passes "b" and reaches "a" after it.
-        assert!(search_in_place(&bytes, b"c").is_err());
         assert_eq!(
-            search_in_place(&bytes, b"b").unwrap(),
+            search_in_place(&bytes, b"a", |e| Record::from(e)).unwrap(),
+            None
+        );
+        // Passes "b" and reaches "a" after it.
+        assert!(search_in_place(&bytes, b"c", |e| Record::from(e)).is_err());
+        assert_eq!(
+            search_in_place(&bytes, b"b", |e| Record::from(e)).unwrap(),
             Some(Record::Value(b"v".to_vec()))
         );
     }
@@ -1386,7 +1434,7 @@ mod tests {
         // Scans from every block boundary and between them.
         for start in keys.iter().step_by(7) {
             let read = |t: &SsTable| {
-                let mut cursor = t.cursor_from(Bound::Included(start.as_slice()));
+                let mut cursor = t.cursor_from(Bound::Included(start.as_slice()), Values::Kept);
                 let mut out = Vec::new();
                 while let Some((k, _)) = cursor.next_entry() {
                     // Without a cache the first block's keys below the start

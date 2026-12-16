@@ -152,11 +152,14 @@ fuzz_target!(|data: &[u8]| {
             10 | 11 => {
                 let k = input.key();
                 assert_eq!(db.get(&k).expect("get"), model.get(&k).cloned(), "get {k:?}");
+                assert_eq!(db.contains(&k).expect("contains"), model.contains_key(&k), "{k:?}");
             }
             12 | 13 => {
                 let (start, end) = (input.bound(), input.bound());
                 let limit = usize::from(input.byte() % 8);
                 let want = model_range(&model, &start, &end);
+                let keys = db.scan_keys((start.clone(), end.clone())).expect("scan_keys");
+                assert!(keys.eq(want.iter().map(|(k, _)| k.clone())), "scan_keys {start:?}..{end:?}");
                 if limit == 0 {
                     let got: Vec<_> = db.scan((start.clone(), end.clone())).expect("scan").collect();
                     assert_eq!(got, want, "scan {start:?}..{end:?}");

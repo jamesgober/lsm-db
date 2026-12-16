@@ -78,3 +78,69 @@ impl DoubleEndedIterator for Scan {
         self.inner.next_back()
     }
 }
+
+/// An ascending iterator over the keys of a range, returned by
+/// [`Lsm::scan_keys`](crate::Lsm::scan_keys) and
+/// [`Lsm::scan_keys_limit`](crate::Lsm::scan_keys_limit).
+///
+/// Yields the keys a [`Scan`] of the same range would, without their values.
+/// Like a `Scan` it is a snapshot that holds its whole result in memory, which
+/// here is the keys alone.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let dir = tempfile::tempdir()?;
+/// let db = lsm_db::Lsm::open(dir.path())?;
+/// db.put(b"a", b"1")?;
+/// db.put(b"b", b"2")?;
+///
+/// let mut keys = db.scan_keys(..)?;
+/// assert_eq!(keys.len(), 2);
+/// assert_eq!(keys.next_back(), Some(b"b".to_vec()));
+/// assert_eq!(keys.next(), Some(b"a".to_vec()));
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct ScanKeys {
+    inner: std::vec::IntoIter<Vec<u8>>,
+}
+
+impl ScanKeys {
+    /// Wrap a materialised, already-sorted set of live keys.
+    pub(crate) fn new(keys: Vec<Vec<u8>>) -> Self {
+        ScanKeys {
+            inner: keys.into_iter(),
+        }
+    }
+}
+
+impl Iterator for ScanKeys {
+    type Item = Vec<u8>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl ExactSizeIterator for ScanKeys {
+    #[inline]
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl DoubleEndedIterator for ScanKeys {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.inner.next_back()
+    }
+}

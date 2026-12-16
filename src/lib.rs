@@ -82,7 +82,7 @@
 //!
 //! | Feature | Default | Description |
 //! |---------|---------|-------------|
-//! | `std` | yes | Standard library. The engine (`Lsm`, `LsmConfig`, `Batch`, `Scan`) requires it. Implies `alloc`, and adds the `error-forge` integration and run-time CRC32C hardware detection. |
+//! | `std` | yes | Standard library. The engine (`Lsm`, `LsmConfig`, `Batch`, `Scan`, `ScanKeys`) requires it. Implies `alloc`, and adds the `error-forge` integration and run-time CRC32C hardware detection. |
 //! | `alloc` | via `std` | Heap allocation without `std`: the [`format`](mod@format) codec (`RunWriter`, `RunReader`). |
 //! | `durability` | no | Crash-safe writes via a `wal-db` write-ahead log. Implies `std`. |
 //! | `bloom` | no | Bloom-filtered point lookups via `bloom-lib`. Implies `std`. |
@@ -217,7 +217,7 @@ pub use crate::error::{Error, Result};
 #[cfg(feature = "std")]
 pub use crate::memory::{MemoryUsage, ValueSpace};
 #[cfg(feature = "std")]
-pub use crate::scan::Scan;
+pub use crate::scan::{Scan, ScanKeys};
 
 /// The crate's common imports in one `use`.
 ///
@@ -232,5 +232,5 @@ pub use crate::scan::Scan;
 /// ```
 #[cfg(feature = "std")]
 pub mod prelude {
-    pub use crate::{Batch, Error, Lsm, LsmConfig, Result, Scan};
+    pub use crate::{Batch, Error, Lsm, LsmConfig, Result, Scan, ScanKeys};
 }

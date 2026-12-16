@@ -57,9 +57,17 @@ fn contents(db: &Lsm) -> Model {
     db.scan(..).unwrap().collect()
 }
 
-/// Every key of `model` reads back by `get`, and a full scan is `model`.
+/// Every key of `model` reads back by `get`, a full scan is `model`, and the
+/// reads of keys alone say the same without a value file.
 fn check(db: &Lsm, model: &Model, what: &str) {
     assert_eq!(&contents(db), model, "{what}: scan");
+    let _ = vlog::value_reads::take();
+    let keys: Vec<Vec<u8>> = db.scan_keys(..).unwrap().collect();
+    assert!(keys.iter().eq(model.keys()), "{what}: scan_keys");
+    for k in model.keys() {
+        assert!(db.contains(k).unwrap(), "{what}: contains");
+    }
+    assert_eq!(vlog::value_reads::take(), 0, "{what}: value files read");
     for (k, v) in model {
         assert_eq!(db.get(k).unwrap().as_ref(), Some(v), "{what}: get");
     }
@@ -862,4 +870,74 @@ fn test_random_work_matches_a_model() {
             .collect();
         assert_eq!(found, named);
     }
+}
+
+/// The reads of keys alone never read a value file, whether the key is
+/// separated, in a run, in the buffer, deleted, or absent; `get` and `scan`
+/// do, which shows that the count works.
+#[test]
+fn test_key_reads_make_no_value_file_reads() {
+    for cache in [0, 8 << 20] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Lsm::open_with(dir.path(), config().block_cache_capacity(cache)).unwrap();
+        let mut model = Model::new();
+        for round in 0..3u8 {
+            for n in 0..40u8 {
+                let (key, size) = ([b'k', n], if n % 2 == 0 { 4 * MIN } else { 100 });
+                let value = (n % 7 != round).then(|| big(round + n, size));
+                apply(&db, &mut model, &[(&key[..], value)]);
+            }
+            if round < 2 {
+                db.flush().unwrap();
+            }
+        }
+        let separated = db.value_space().files();
+        assert!(separated > 0);
+
+        let _ = vlog::value_reads::take();
+        // Three passes, so that the blocks also come from the cache.
+        for _ in 0..3 {
+            for n in 0..60u8 {
+                let key = [b'k', n];
+                assert_eq!(db.contains(key).unwrap(), model.contains_key(&key[..]));
+            }
+            assert!(db.scan_keys(..).unwrap().eq(model.keys().cloned()));
+            let range = vec![b'k', 5]..vec![b'k', 30];
+            let keys = db.scan_keys_limit(range.clone(), 9).unwrap();
+            assert!(keys.eq(model.range(range).take(9).map(|(k, _)| k.clone())));
+        }
+        assert_eq!(vlog::value_reads::take(), 0);
+
+        // The same store, read with the values.
+        let on_disk: Vec<u8> = vec![b'k', 2]; // deleted only in the buffer
+        assert!(!db.contains(&on_disk).unwrap());
+        db.flush().unwrap();
+        let _ = vlog::value_reads::take();
+        let _ = db.get([b'k', 4]).unwrap().unwrap();
+        assert_eq!(vlog::value_reads::take(), 1);
+        assert_eq!(contents(&db), model);
+        assert!(vlog::value_reads::take() > 1);
+    }
+}
+
+/// The one difference from `get` and `scan`: a key whose value file is damaged
+/// is reported as present.
+#[test]
+fn test_a_key_with_a_damaged_value_is_reported_as_present() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Lsm::open_with(dir.path(), config()).unwrap();
+    db.put(b"a", big(1, 4 * MIN)).unwrap();
+    db.put(b"b", b"small").unwrap();
+    db.close().unwrap();
+    let path = dir.path().join(&value_files(dir.path())[0]);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[2 * MIN] ^= 1;
+    fs::write(&path, bytes).unwrap();
+
+    let db = Lsm::open_with(dir.path(), config()).unwrap();
+    assert!(matches!(db.get(b"a"), Err(Error::Corruption { .. })));
+    assert!(db.scan(..).is_err());
+    assert!(db.contains(b"a").unwrap());
+    let keys: Vec<_> = db.scan_keys(..).unwrap().collect();
+    assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec()]);
 }

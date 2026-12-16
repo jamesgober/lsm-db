@@ -5,8 +5,8 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
-  # Runs the value-separation A/B benchmark (the `value-separation-ab` job)
-  # besides everything else.
+  # Runs the key-read and value-separation benchmarks (the
+  # `value-separation-ab` job) besides everything else.
   workflow_dispatch:
 
 env:
@@ -203,5 +203,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Benchmark
+      - name: Key reads
+        run: cargo bench --bench key_reads
+      - name: Value separation
         run: cargo bench --bench value_separation
