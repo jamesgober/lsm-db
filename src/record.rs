@@ -30,13 +30,24 @@ impl Record {
     }
 
     /// The record as a run stores it.
-    #[cfg(test)]
     #[inline]
     pub(crate) fn as_stored(&self) -> Stored<'_> {
         match self {
             Record::Value(v) => Stored::Value(v),
             Record::Pointer(p) => Stored::Pointer(*p),
             Record::Tombstone => Stored::Tombstone,
+        }
+    }
+}
+
+impl Record {
+    /// `entry` without its value: what a read of keys alone needs to know.
+    #[inline]
+    pub(crate) fn without_value(entry: Stored<'_>) -> Self {
+        match entry {
+            Stored::Value(_) => Record::Value(Vec::new()),
+            Stored::Pointer(p) => Record::Pointer(p),
+            Stored::Tombstone => Record::Tombstone,
         }
     }
 }

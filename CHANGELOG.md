@@ -18,6 +18,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.14.0] - 2026-12-16
+
+Reads of keys without their values. Additions only: no format change, and nothing that was there moved.
+
+### Added
+
+- `Lsm::contains(key)`: whether a key has a value. It is `true` exactly when `get` would return `Some`.
+- `Lsm::scan_keys(range)` and `Lsm::scan_keys_limit(range, limit)`: the keys that `scan` and `scan_limit` would return, as a `ScanKeys` iterator. `ScanKeys` is in the prelude.
+- `benches/key_reads.rs`, with its figures in `docs/PERFORMANCE.md`.
+
+None of the three reads a value file. For values that `LsmConfig::value_separation` keeps in value files the gain is large: on GitHub's Linux runner a `contains` took about 0.3 us where `get` took 41 us for a 256 KiB value, and a listing of 200 such keys took 28 us where `scan` took 34 ms. A value kept in a run lies in the same block as its key, so the block is still read and only the copy of the value is saved.
+
+There is one difference from `get` and `scan`: a key whose value file is missing or damaged is reported as present, where those return an error.
+
+---
+
 ## [1.13.2] - 2026-12-16
 
 An open no longer removes a run that may be the only good copy of the data. No API or format change.
@@ -792,7 +808,8 @@ Initial scaffold and repository bootstrap. No lsm-db logic yet &mdash; this rele
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.13.2...HEAD
+[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.14.0...HEAD
+[1.14.0]: https://github.com/jamesgober/lsm-db/compare/v1.13.2...v1.14.0
 [1.13.2]: https://github.com/jamesgober/lsm-db/compare/v1.13.1...v1.13.2
 [1.13.1]: https://github.com/jamesgober/lsm-db/compare/v1.13.0...v1.13.1
 [1.13.0]: https://github.com/jamesgober/lsm-db/compare/v1.12.1...v1.13.0

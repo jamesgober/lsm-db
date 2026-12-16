@@ -87,6 +87,48 @@ proptest! {
         prop_assert_eq!(got.collect::<Vec<_>>(), want);
     }
 
+    /// The reads of keys alone are the reads of pairs without the values:
+    /// `contains` is `get(..).is_some()` for every key there could be, and
+    /// `scan_keys` and `scan_keys_limit` give the keys of `scan`.
+    #[test]
+    fn key_reads_agree_with_get_and_scan(
+        ops in proptest::collection::vec(op(), 0..120),
+        config in config(),
+        separate in prop_oneof![Just(None), (1usize..5).prop_map(Some)],
+        cached in any::<bool>(),
+        start in bound(),
+        end in bound(),
+        limit in prop_oneof![Just(0usize), Just(1usize), 0usize..40, Just(usize::MAX)],
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = match separate {
+            Some(len) => config.value_separation(len),
+            None => config,
+        };
+        let config = if cached { config } else { config.block_cache_capacity(0) };
+        let db = Lsm::open_with(dir.path(), config).unwrap();
+        apply(&db, &ops);
+        // Twice: the second time, blocks also come from the cache.
+        for _ in 0..2 {
+            for a in 0u8..5 {
+                for tail in [&[][..], &[0], &[3], &[1, 2], &[4, 4]] {
+                    let key = [&[a], tail].concat();
+                    prop_assert_eq!(db.contains(&key).unwrap(), db.get(&key).unwrap().is_some());
+                }
+            }
+            let range = (start.clone(), end.clone());
+            let want: Vec<_> = db.scan(range.clone()).unwrap().map(|(k, _)| k).collect();
+            for key in &want {
+                prop_assert!(db.contains(key).unwrap());
+            }
+            let first: Vec<_> = want.iter().take(limit).cloned().collect();
+            let got = db.scan_keys_limit(range.clone(), limit).unwrap();
+            prop_assert_eq!(got.len(), first.len());
+            prop_assert_eq!(got.collect::<Vec<_>>(), first);
+            prop_assert_eq!(db.scan_keys(range).unwrap().collect::<Vec<_>>(), want);
+        }
+    }
+
     /// Paging with `scan_limit` from the last key of each page visits the
     /// whole range once, in order.
     #[test]

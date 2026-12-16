@@ -42,8 +42,8 @@ use crate::memory::{MemoryUsage, ValueSpace};
 use crate::memtable::MemTable;
 use crate::merge::Merge;
 use crate::record::Record;
-use crate::scan::Scan;
-use crate::sstable::{SsTable, SsTableWriter};
+use crate::scan::{Scan, ScanKeys};
+use crate::sstable::{SsTable, SsTableWriter, Values};
 use crate::vlog::{self, ValueFile, ValueWriter};
 
 /// A live value file, and the bytes of its records that runs point to as
@@ -984,6 +984,40 @@ impl Lsm {
         self.engine.get(key.as_ref())
     }
 
+    /// Whether `key` has a value: `true` exactly when [`get`](Self::get)
+    /// would return `Some`, without reading the value.
+    ///
+    /// With [value separation](crate::LsmConfig::value_separation) no value
+    /// file is read, so the cost does not grow with a separated value. A value
+    /// kept in a run shares its block with the key: the block is still read
+    /// and checked, and only the copy of the value is saved.
+    ///
+    /// There is one difference from `get`. A key whose value file is missing
+    /// or damaged is reported as present, where `get` returns an error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = tempfile::tempdir()?;
+    /// let db = lsm_db::Lsm::open(dir.path())?;
+    /// db.put(b"present", b"1")?;
+    /// assert!(db.contains(b"present")?);
+    /// assert!(!db.contains(b"missing")?);
+    /// db.delete(b"present")?;
+    /// assert!(!db.contains(b"present")?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] or [`Error::Corruption`] when a run cannot be read or
+    /// fails its checks.
+    pub fn contains(&self, key: impl AsRef<[u8]>) -> Result<bool> {
+        self.engine.contains(key.as_ref())
+    }
+
     /// Iterate the live `(key, value)` pairs whose key falls in `range`, in
     /// ascending key order.
     ///
@@ -1063,6 +1097,85 @@ impl Lsm {
         R: RangeBounds<Vec<u8>>,
     {
         self.engine.scan(range, limit)
+    }
+
+    /// The live keys in `range`, in ascending order: the keys of
+    /// [`scan`](Self::scan) at the same moment, without their values.
+    ///
+    /// The bounds and the snapshot are those of `scan`. The result holds the
+    /// keys alone. With
+    /// [value separation](crate::LsmConfig::value_separation) no value file
+    /// is read. Values kept in runs lie in the same blocks as their keys: the
+    /// blocks are still read and checked, and only the copies of the values
+    /// are saved.
+    ///
+    /// There is one difference from `scan`. A key whose value file is missing
+    /// or damaged is in the result, where `scan` returns an error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = tempfile::tempdir()?;
+    /// let db = lsm_db::Lsm::open(dir.path())?;
+    /// db.put(b"a", b"1")?;
+    /// db.put(b"b", b"2")?;
+    /// db.put(b"c", b"3")?;
+    ///
+    /// let keys: Vec<_> = db.scan_keys(b"a".to_vec()..b"c".to_vec())?.collect();
+    /// assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec()]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] or [`Error::Corruption`] when a run cannot be read or
+    /// fails its checks.
+    pub fn scan_keys<R>(&self, range: R) -> Result<ScanKeys>
+    where
+        R: RangeBounds<Vec<u8>>,
+    {
+        self.engine.scan_keys(range, usize::MAX)
+    }
+
+    /// The first `limit` live keys in `range`, in ascending order: the keys of
+    /// [`scan_limit`](Self::scan_limit) at the same moment, without their
+    /// values.
+    ///
+    /// The work follows `limit`, as it does for `scan_limit`, and values are
+    /// left alone as in [`scan_keys`](Self::scan_keys). To page through a large
+    /// range, start the next page after the last key returned.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::ops::Bound;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = tempfile::tempdir()?;
+    /// let db = lsm_db::Lsm::open(dir.path())?;
+    /// for k in [b"a", b"b", b"c"] {
+    ///     db.put(k, b"v")?;
+    /// }
+    ///
+    /// let page: Vec<_> = db.scan_keys_limit(.., 2)?.collect();
+    /// assert_eq!(page, vec![b"a".to_vec(), b"b".to_vec()]);
+    ///
+    /// let after = (Bound::Excluded(b"b".to_vec()), Bound::Unbounded);
+    /// let next: Vec<_> = db.scan_keys_limit(after, 2)?.collect();
+    /// assert_eq!(next, vec![b"c".to_vec()]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`scan_keys`](Self::scan_keys).
+    pub fn scan_keys_limit<R>(&self, range: R, limit: usize) -> Result<ScanKeys>
+    where
+        R: RangeBounds<Vec<u8>>,
+    {
+        self.engine.scan_keys(range, limit)
     }
 
     /// Force the in-memory buffer to disk as a new run.
@@ -1454,13 +1567,71 @@ impl Engine {
         Ok(None)
     }
 
+    /// Whether `key` is live: [`get`](Self::get) without its value.
+    fn contains(&self, key: &[u8]) -> Result<bool> {
+        let runs = {
+            let inner = self.read_guard();
+            match inner.memtable.get(key) {
+                Some(entry) => return Ok(!entry.is_tombstone()),
+                None => inner.runs.clone(),
+            }
+        };
+        for run in &runs {
+            if run.might_contain(key) {
+                if let Some(live) = run.lookup_live(key)? {
+                    return Ok(live);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// The first `limit` live pairs in `range` (`usize::MAX`: all of them).
     fn scan<R>(&self, range: R, limit: usize) -> Result<Scan>
     where
         R: RangeBounds<Vec<u8>>,
     {
+        let mut out = Vec::new();
+        self.walk(range, limit, Values::Kept, |values, key, record| {
+            let value = match record {
+                Record::Value(value) => value,
+                Record::Pointer(ptr) => resolve(values, ptr, &key)?,
+                Record::Tombstone => return Ok(()), // a merge emits none
+            };
+            out.push((key, value));
+            Ok(())
+        })?;
+        Ok(Scan::new(out))
+    }
+
+    /// The first `limit` live keys in `range` (`usize::MAX`: all of them).
+    fn scan_keys<R>(&self, range: R, limit: usize) -> Result<ScanKeys>
+    where
+        R: RangeBounds<Vec<u8>>,
+    {
+        let mut out = Vec::new();
+        self.walk(range, limit, Values::Skipped, |_, key, _| {
+            out.push(key);
+            Ok(())
+        })?;
+        Ok(ScanKeys::new(out))
+    }
+
+    /// Give `each` the first `limit` live entries in `range`, in ascending
+    /// key order, with the value files their pointers lead to. With
+    /// [`Values::Skipped`] the values that are not pointers are empty.
+    fn walk<R>(
+        &self,
+        range: R,
+        limit: usize,
+        wanted: Values,
+        mut each: impl FnMut(&ValueSet, Vec<u8>, Record) -> Result<()>,
+    ) -> Result<()>
+    where
+        R: RangeBounds<Vec<u8>>,
+    {
         if limit == 0 {
-            return Ok(Scan::new(Vec::new()));
+            return Ok(());
         }
         let start = range.start_bound().map(Vec::as_slice);
         let end = range.end_bound().map(Vec::as_slice);
@@ -1470,12 +1641,16 @@ impl Engine {
             // bound the result: every pair returned is at or below the last
             // of them, and the buffer entries after it are not needed.
             let mut mem: Vec<(Vec<u8>, Record)> = Vec::new();
-            let mut values = 0;
+            let mut live = 0;
             for (key, entry) in inner.memtable.range(start, end) {
-                mem.push((key.to_vec(), Record::from(entry)));
+                let record = match wanted {
+                    Values::Kept => Record::from(entry),
+                    Values::Skipped => Record::without_value(entry.into()),
+                };
+                mem.push((key.to_vec(), record));
                 if !entry.is_tombstone() {
-                    values += 1;
-                    if values == limit {
+                    live += 1;
+                    if live == limit {
                         break;
                     }
                 }
@@ -1487,27 +1662,23 @@ impl Engine {
         // a scan costs its range, not every key before it; and each run
         // reads a block only when the merge reaches it, so a limited scan
         // stops reading at its last pair.
-        let cursors = runs.iter().map(|r| r.cursor_from(start)).collect();
-        let mut out = Vec::new();
+        let cursors = runs.iter().map(|r| r.cursor_from(start, wanted)).collect();
+        let mut taken = 0;
         for item in Merge::new(mem, cursors) {
             let (key, record) = item?;
             match position(&range, &key) {
                 Pos::Below => {}
                 Pos::In => {
-                    let value = match record {
-                        Record::Value(value) => value,
-                        Record::Pointer(ptr) => resolve(&values, ptr, &key)?,
-                        Record::Tombstone => continue,
-                    };
-                    out.push((key, value));
-                    if out.len() == limit {
+                    each(&values, key, record)?;
+                    taken += 1;
+                    if taken == limit {
                         break;
                     }
                 }
                 Pos::Above => break, // ascending stream: nothing further qualifies
             }
         }
-        Ok(Scan::new(out))
+        Ok(())
     }
 
     fn flush(&self) -> Result<()> {

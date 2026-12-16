@@ -46,11 +46,14 @@
     - [`Lsm::open_with`](#lsmopen_with)
     - [`Lsm::put`](#lsmput)
     - [`Lsm::get`](#lsmget)
+    - [`Lsm::contains`](#lsmcontains)
     - [`Lsm::delete`](#lsmdelete)
     - [`Lsm::write`](#lsmwrite)
     - [`Lsm::scan`](#lsmscan)
     - [`Lsm::scan_prefix`](#lsmscan_prefix)
     - [`Lsm::scan_limit`](#lsmscan_limit)
+    - [`Lsm::scan_keys`](#lsmscan_keys)
+    - [`Lsm::scan_keys_limit`](#lsmscan_keys_limit)
     - [`Lsm::flush`](#lsmflush)
     - [`Lsm::compact`](#lsmcompact)
     - [`Lsm::close`](#lsmclose)
@@ -68,6 +71,7 @@
   - [`DEFAULT_VALUE_FILE_REWRITE`](#default_value_file_rewrite)
   - [`Batch`](#batch)
   - [`Scan`](#scan)
+  - [`ScanKeys`](#scankeys)
   - [`MemoryUsage`](#memoryusage)
   - [`ValueSpace`](#valuespace)
   - [`Error` & `Result`](#error--result)
@@ -324,6 +328,35 @@ an [`Error`](#error--result) on an I/O failure or a corrupt run.
 assert_eq!(db.get(b"missing")?, None);
 db.put(b"present", b"1")?;
 assert_eq!(db.get(b"present")?, Some(b"1".to_vec()));
+# Ok(())
+# }
+```
+
+---
+
+#### `Lsm::contains`
+
+```rust
+pub fn contains(&self, key: impl AsRef<[u8]>) -> Result<bool>
+```
+
+Since 1.14. Whether `key` has a value: `true` exactly when [`get`](#lsmget) would
+return `Some`, without reading the value.
+
+With [value separation](#value-separation) no value file is read, so the cost does not grow
+with a separated value. A value kept in a run shares its block with the key: the
+block is still read and checked, and only the copy of the value is saved.
+
+There is one difference from `get`: a key whose value file is missing or damaged is
+reported as present, where `get` returns an error.
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let dir = tempfile::tempdir()?;
+let db = lsm_db::Lsm::open(dir.path())?;
+db.put(b"present", b"1")?;
+assert!(db.contains(b"present")?);
+assert!(!db.contains(b"missing")?);
 # Ok(())
 # }
 ```
@@ -711,6 +744,77 @@ assert_eq!(page, vec![b"a".to_vec(), b"c".to_vec()]);
 let after = (Bound::Excluded(b"c".to_vec()), Bound::Unbounded);
 let next: Vec<_> = db.scan_limit(after, 2)?.map(|(k, _)| k).collect();
 assert_eq!(next, vec![b"d".to_vec()]);
+# Ok(())
+# }
+```
+
+---
+
+#### `Lsm::scan_keys`
+
+```rust
+pub fn scan_keys<R>(&self, range: R) -> Result<ScanKeys>
+where
+    R: RangeBounds<Vec<u8>>,
+```
+
+Since 1.14. The live keys in `range`, in ascending order: the keys of
+[`scan`](#lsmscan) at the same moment, without their values. The bounds and the
+snapshot are those of `scan`, and the returned [`ScanKeys`](#scankeys) holds the
+keys alone.
+
+With [value separation](#value-separation) no value file is read. Values kept in runs lie
+in the same blocks as their keys: the blocks are still read and checked, and only
+the copies of the values are saved. The large gain is for separated values; see
+[the figures](./PERFORMANCE.md#reads-of-keys-alone).
+
+There is one difference from `scan`: a key whose value file is missing or damaged is
+in the result, where `scan` returns an error.
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let dir = tempfile::tempdir()?;
+let db = lsm_db::Lsm::open(dir.path())?;
+db.put(b"a", b"1")?;
+db.put(b"b", b"2")?;
+db.put(b"c", b"3")?;
+
+let keys: Vec<_> = db.scan_keys(b"a".to_vec()..b"c".to_vec())?.collect();
+assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec()]);
+# Ok(())
+# }
+```
+
+---
+
+#### `Lsm::scan_keys_limit`
+
+```rust
+pub fn scan_keys_limit<R>(&self, range: R, limit: usize) -> Result<ScanKeys>
+where
+    R: RangeBounds<Vec<u8>>,
+```
+
+Since 1.14. The first `limit` live keys in `range`, in ascending order: the keys of
+[`scan_limit`](#lsmscan_limit) at the same moment. The work follows `limit`, as it
+does there, and values are left alone as in [`scan_keys`](#lsmscan_keys).
+
+```rust
+# use std::ops::Bound;
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let dir = tempfile::tempdir()?;
+let db = lsm_db::Lsm::open(dir.path())?;
+for k in [b"a", b"b", b"c"] {
+    db.put(k, b"v")?;
+}
+
+let page: Vec<_> = db.scan_keys_limit(.., 2)?.collect();
+assert_eq!(page, vec![b"a".to_vec(), b"b".to_vec()]);
+
+// The next page starts after the last key of this one.
+let after = (Bound::Excluded(b"b".to_vec()), Bound::Unbounded);
+let next: Vec<_> = db.scan_keys_limit(after, 2)?.collect();
+assert_eq!(next, vec![b"c".to_vec()]);
 # Ok(())
 # }
 ```
@@ -1107,6 +1211,33 @@ assert_eq!(reverse, vec![b"c".to_vec(), b"b".to_vec(), b"a".to_vec()]);
 
 ---
 
+### `ScanKeys`
+
+```rust
+pub struct ScanKeys { /* ... */ }
+```
+
+Since 1.14. The ascending iterator returned by [`Lsm::scan_keys`](#lsmscan_keys) and
+[`Lsm::scan_keys_limit`](#lsmscan_keys_limit). It yields each key as a `Vec<u8>` and
+implements [`Iterator`], [`ExactSizeIterator`], and [`DoubleEndedIterator`].
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let dir = tempfile::tempdir()?;
+# let db = lsm_db::Lsm::open(dir.path())?;
+db.put(b"a", b"1")?;
+db.put(b"b", b"2")?;
+
+let mut keys = db.scan_keys(..)?;
+assert_eq!(keys.len(), 2);
+assert_eq!(keys.next_back(), Some(b"b".to_vec()));
+assert_eq!(keys.next(), Some(b"a".to_vec()));
+# Ok(())
+# }
+```
+
+---
+
 ### `BlockCache`
 
 ```rust
@@ -1263,7 +1394,7 @@ fn classify(err: &Error) -> bool {
 pub mod prelude { /* re-exports */ }
 ```
 
-Brings the common surface — `Lsm`, `LsmConfig`, `Batch`, `Scan`, `Error`,
+Brings the common surface — `Lsm`, `LsmConfig`, `Batch`, `Scan`, `ScanKeys`, `Error`,
 `Result` — into scope in one `use`.
 
 ```rust

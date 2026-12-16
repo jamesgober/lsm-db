@@ -112,15 +112,27 @@ fn lose_manifest(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// What the store holds, read by a scan and by a `get` of every key.
+/// What the store holds, read by a scan and by a `get` of every key the
+/// workload or the store has. The reads of keys alone must agree with both.
 fn contents(db: &Lsm, keys: &State) -> Result<State, String> {
     let all: State = db.scan(..).map_err(|e| format!("scan: {e}"))?.collect();
-    for key in keys.keys().chain(all.keys()) {
-        let got = db.get(key).map_err(|e| format!("get {key:?}: {e}"))?;
+    let every = ["a", "b", "c", "d", "e", "f", "s"].map(|key| key.as_bytes().to_vec());
+    for key in every.iter().chain(keys.keys()).chain(all.keys()) {
+        let name = String::from_utf8_lossy(key);
+        let got = db.get(key).map_err(|e| format!("get {name:?}: {e}"))?;
         if got.as_ref() != all.get(key) {
-            let key = String::from_utf8_lossy(key);
-            return Err(format!("get and scan disagree on {key:?}"));
+            return Err(format!("get and scan disagree on {name:?}"));
         }
+        let there = db
+            .contains(key)
+            .map_err(|e| format!("contains {name:?}: {e}"))?;
+        if there != got.is_some() {
+            return Err(format!("contains says {there} of {name:?}, get does not"));
+        }
+    }
+    let found = db.scan_keys(..).map_err(|e| format!("scan_keys: {e}"))?;
+    if !found.eq(all.keys().cloned()) {
+        return Err("scan_keys and scan disagree".to_owned());
     }
     Ok(all)
 }

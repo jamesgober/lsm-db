@@ -156,9 +156,32 @@ pub(crate) struct ValueFile {
     graveyard: Option<Arc<crate::wipe::Graveyard>>,
 }
 
+/// Per-thread count of value-file opens and reads, so that a test can assert
+/// that a read of keys makes none. Thread-local so parallel tests and the
+/// compactor do not interfere.
+#[cfg(test)]
+pub(crate) mod value_reads {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The current thread's count since the last call.
+    pub(crate) fn take() -> u64 {
+        COUNT.with(|c| c.replace(0))
+    }
+}
+
 impl ValueFile {
     /// Open the value file at `path` and check its magic and footer.
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        #[cfg(test)]
+        value_reads::record();
         let file = File::open(path).map_err(|e| Error::io("open value file", e))?;
         let len = file
             .metadata()
@@ -210,6 +233,8 @@ impl ValueFile {
     /// Read the value `ptr` points to, which a run holds for `key`: one
     /// positioned read of the record, whose checksum and key are checked.
     pub(crate) fn read(&self, ptr: ValuePtr, key: &[u8]) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        value_reads::record();
         let len = ptr.len as usize;
         let inside = ptr.offset >= MAGIC.len() as u64
             && len >= RECORD_FRAMING
