@@ -21,7 +21,12 @@
 //! RUSTFLAGS="--cfg outage" cargo test --test crash --all-features
 //! RUSTFLAGS="--cfg outage" cargo test --test crash
 //! RUSTFLAGS="--cfg outage --cfg windows_path" cargo test --test crash --all-features
+//! LSM_CRASH_COMPACTION_RATE=16384 RUSTFLAGS="--cfg outage" cargo test --test crash
 //! ```
+//!
+//! With `LSM_CRASH_COMPACTION_RATE` set, every store's background
+//! compaction is paced at that many bytes per second
+//! (`LsmConfig::compaction_rate`), so each case runs paced as well.
 //!
 //! The last line, on a Unix host, builds the Windows code path, which syncs
 //! renamed files and no directory. It is checked under the kit's ordered rule
@@ -179,10 +184,25 @@ struct Case {
     model: Model,
 }
 
+/// `config`, paced at `LSM_CRASH_COMPACTION_RATE` when that is set.
+fn paced(config: LsmConfig) -> LsmConfig {
+    match std::env::var("LSM_CRASH_COMPACTION_RATE") {
+        Ok(rate) => config.compaction_rate(rate.parse().expect("a rate in bytes per second")),
+        Err(_) => config,
+    }
+}
+
 impl Case {
     fn new(config: LsmConfig, steps: Vec<Step>) -> Self {
+        let steps = steps
+            .into_iter()
+            .map(|step| match step {
+                Reopen(next) => Reopen(paced(next)),
+                step => step,
+            })
+            .collect();
         Case {
-            config,
+            config: paced(config),
             steps,
             entry: Entry::Open,
             model: model(),
@@ -385,6 +405,15 @@ fn test_writes_survive_when_the_buffer_flushes_itself() {
 #[test]
 fn test_writes_survive_background_compaction() {
     Case::new(manual().compaction_trigger(2), steps()).run();
+}
+
+/// As above with the compactor paced at 16 KiB/s, so it sleeps part way
+/// through its merges and wipes while the writes go on.
+#[test]
+fn test_writes_survive_paced_background_compaction() {
+    let config = manual().compaction_trigger(2).compaction_rate(16 << 10);
+    Case::new(config.clone(), steps()).run();
+    Case::new(config.secure_delete(true).value_separation(500), garbage()).run();
 }
 
 #[test]

@@ -61,9 +61,11 @@
     - [`Lsm::take_compaction_error`](#lsmtake_compaction_error)
     - [`Lsm::memory`](#lsmmemory)
     - [`Lsm::set_memtable_capacity`](#lsmset_memtable_capacity)
+    - [`Lsm::set_compaction_rate`](#lsmset_compaction_rate)
     - [`Lsm::value_space`](#lsmvalue_space)
   - [`LsmConfig`](#lsmconfig)
     - [Value separation](#value-separation)
+    - [Paced compaction](#paced-compaction)
   - [`BlockCache`](#blockcache)
   - [`DEFAULT_MEMTABLE_CAPACITY`](#default_memtable_capacity)
   - [`DEFAULT_COMPACTION_TRIGGER`](#default_compaction_trigger)
@@ -878,6 +880,30 @@ assert_eq!(db.memory().memtable_entries(), 0); // flushed
 
 ---
 
+#### `Lsm::set_compaction_rate`
+
+```rust
+pub fn set_compaction_rate(&self, bytes_per_sec: u64)
+pub fn compaction_rate(&self) -> u64
+```
+
+Since 1.15. Change the background compaction's rate while the engine runs, in
+bytes per second; `0` stops pacing. A compaction running now takes the new rate
+at its next check. `compaction_rate` reads it back. See
+[Paced compaction](#paced-compaction).
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let dir = tempfile::tempdir()?;
+let db = lsm_db::Lsm::open(dir.path())?;
+db.set_compaction_rate(16 << 20); // 16 MiB/s
+assert_eq!(db.compaction_rate(), 16 << 20);
+# Ok(())
+# }
+```
+
+---
+
 #### `Lsm::value_space`
 
 ```rust
@@ -935,6 +961,8 @@ Tier-2 tuning parameters, passed to [`Lsm::open_with`](#lsmopen_with). Build wit
 | `.value_separation_bytes(&self) -> Option<usize>` | Since 1.13. The threshold, or `None` when values stay in the runs. |
 | `.value_file_rewrite(percent: u8) -> LsmConfig` | Since 1.13. The share of a value file's bytes that may be garbage before a compaction rewrites it; default [`DEFAULT_VALUE_FILE_REWRITE`](#default_value_file_rewrite) (50), clamped to 1..=99. Consumes and returns `self`. |
 | `.value_file_rewrite_percent(&self) -> u8` | Since 1.13. The rewrite bound, in percent. |
+| `.compaction_rate(bytes_per_sec: u64) -> LsmConfig` | Since 1.15. Pace background compaction to at most `bytes_per_sec` bytes written per second; `0` (the default) leaves it unpaced. See [Paced compaction](#paced-compaction). Consumes and returns `self`. |
+| `.compaction_rate_bytes(&self) -> u64` | Since 1.15. The rate, or `0` when compaction is not paced. |
 
 The capacity counts key and value bytes only, not per-entry bookkeeping, so peak
 resident memory is somewhat higher than the configured number. A capacity of `0`
@@ -1064,6 +1092,47 @@ db.put(b"small", b"stays in the run")?;
 db.flush()?;
 assert_eq!(db.value_space().files(), 1);
 assert_eq!(db.get(b"big")?, Some(vec![7u8; 64 * 1024]));
+# Ok(())
+# }
+```
+
+#### Paced compaction
+
+Since 1.15. A compaction merges every run into one, so it writes about as much
+as the store holds, and with `.secure_delete` as much again to wipe the runs it
+replaced. Unpaced, that burst competes for the disk with whatever else the
+process writes and syncs, such as a database's commit log, whose syncs then wait
+behind it. With `.compaction_rate(bytes_per_sec)` the background compactor
+counts what it writes (runs, value files, and wipes) and sleeps whenever it is
+ahead of the rate, so the same bytes are spread over a longer time.
+
+Pacing gives way rather than let reads degrade:
+
+- while the store has twice `.compaction_trigger` runs or more, the compactor
+  runs unpaced until it is back under, so writes faster than the rate do not
+  pile up runs for a read to visit;
+- a compaction that [`Lsm::compact`](#lsmcompact) runs or waits for, one
+  running when the store closes, and wipes that [`Lsm::flush`](#lsmflush) waits
+  for run unpaced: a caller waits on them.
+
+The compactor checks the rate at least every 64 KiB written and sleeps at most
+20 ms at a time, so a change takes effect within that. Nothing on disk changes;
+the setting only decides when the bytes are written, and every crash and power-cut
+test runs paced as well as unpaced. [`Lsm::set_compaction_rate`](#lsmset_compaction_rate)
+changes the rate while the store runs.
+
+A paced compaction takes longer, so the runs it replaces, and the free space they
+take, stay on disk longer. Pick a rate well above the store's sustained write
+rate: a compaction that cannot keep up reaches the bound above and runs unpaced.
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use lsm_db::{Lsm, LsmConfig};
+
+let dir = tempfile::tempdir()?;
+let config = LsmConfig::new().compaction_rate(32 << 20); // 32 MiB/s
+let db = Lsm::open_with(dir.path(), config)?;
+assert_eq!(db.compaction_rate(), 32 << 20);
 # Ok(())
 # }
 ```

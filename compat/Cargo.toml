@@ -6,6 +6,11 @@
 #   nothing lost and its manifest at version 2 again.
 # Run with `cargo test --manifest-path compat/Cargo.toml`. A standalone crate
 # (its own `[workspace]`), so the main package's builds never pull it in.
+# 1.12.1 is yanked, so it resolves only from `Cargo.lock`, which is kept in
+# the repository for that reason. If a dependency's requirement here moves
+# past what the lock holds, update that one package
+# (`cargo update --manifest-path compat/Cargo.toml -p <name>`), never the
+# whole lock.
 [package]
 name = "lsm-db-compat"
 version = "0.0.0"

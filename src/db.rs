@@ -243,6 +243,8 @@ struct Engine {
     graveyard: Option<Arc<crate::wipe::Graveyard>>,
     /// Held by [`Lsm::compact`], so two calls merge one after the other.
     manual: Mutex<()>,
+    /// The background compactor's pace ([`LsmConfig::compaction_rate`]).
+    gauge: crate::pace::Gauge,
     /// The store keeps value files: its manifest is version 2. Set at the
     /// open that turns value separation on, and kept from then on.
     separated: bool,
@@ -609,6 +611,7 @@ impl Lsm {
         durability.replay(&mut memtable)?;
 
         let memtable_capacity = config.memtable_capacity_bytes();
+        let gauge = crate::pace::Gauge::new(config.compaction_rate_bytes(), runs.len());
         let engine = Arc::new(Engine {
             dir,
             config,
@@ -630,6 +633,7 @@ impl Lsm {
             compaction_bytes: AtomicUsize::new(0),
             graveyard,
             manual: Mutex::new(()),
+            gauge,
             separated,
             #[cfg(test)]
             inject_panic: AtomicBool::new(false),
@@ -1251,6 +1255,8 @@ impl Lsm {
     /// write its run or a replaced run cannot be wiped (it is wiped again at
     /// the next call, or as an orphan at the next open).
     pub fn compact(&self) -> Result<()> {
+        // A paced background compaction this call waits for runs unpaced.
+        let _urgent = crate::pace::Urgent::new(&self.engine.gauge);
         let _one = self.engine.manual.lock().unwrap_or_else(|p| p.into_inner());
         self.engine.flush()?;
         // In a store that separates values, the value files the merge finds
@@ -1414,6 +1420,49 @@ impl Lsm {
         self.engine.maybe_flush(&mut inner)
     }
 
+    /// Change the background compaction's rate while the engine runs, in
+    /// bytes per second; `0` stops pacing. Since 1.15.
+    ///
+    /// As [`LsmConfig::compaction_rate`]; a compaction running now takes
+    /// the new rate at its next check.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = tempfile::tempdir()?;
+    /// let db = lsm_db::Lsm::open(dir.path())?;
+    /// db.set_compaction_rate(16 << 20);
+    /// assert_eq!(db.compaction_rate(), 16 << 20);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_compaction_rate(&self, bytes_per_sec: u64) {
+        self.engine
+            .gauge
+            .rate
+            .store(bytes_per_sec, Ordering::Relaxed);
+    }
+
+    /// The background compaction's rate in bytes per second; `0` when it
+    /// is not paced. Since 1.15.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = tempfile::tempdir()?;
+    /// let config = lsm_db::LsmConfig::new().compaction_rate(1 << 20);
+    /// let db = lsm_db::Lsm::open_with(dir.path(), config)?;
+    /// assert_eq!(db.compaction_rate(), 1 << 20);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn compaction_rate(&self) -> u64 {
+        self.engine.gauge.rate.load(Ordering::Relaxed)
+    }
+
     /// Close the database: stop the background compactor and flush the
     /// in-memory buffer, returning any error the flush hits.
     ///
@@ -1447,6 +1496,9 @@ impl Lsm {
     /// Stop the compactor, then flush the buffer. Safe to call twice: the
     /// second call finds no compactor and an empty buffer.
     fn shut_down(&mut self) -> Result<()> {
+        // A paced compaction still running finishes unpaced. Never undone:
+        // the store is closing.
+        let _ = self.engine.gauge.urgent.fetch_add(1, Ordering::AcqRel);
         {
             let mut state = self
                 .engine
@@ -1739,6 +1791,7 @@ impl Engine {
         crate::fault::check("sync manifest directory")?;
         crate::fault::sync_name(&self.dir, manifest::MANIFEST)?;
         inner.runs = new_runs;
+        self.gauge.runs.store(inner.runs.len(), Ordering::Relaxed);
         inner.values = Arc::new(new_values);
         inner.memtable.clear();
 
@@ -1907,6 +1960,12 @@ impl Engine {
     /// Run one compaction; `Ok(false)` when another is already running.
     /// With `purge`, every value file holding garbage is rewritten.
     fn compact_once(&self, purge: bool) -> Result<bool> {
+        self.compact_paced(purge, false)
+    }
+
+    /// As [`compact_once`](Self::compact_once), at the configured rate when
+    /// `paced` ([`LsmConfig::compaction_rate`]).
+    fn compact_paced(&self, purge: bool, paced: bool) -> Result<bool> {
         if self.compacting.swap(true, Ordering::AcqRel) {
             return Ok(false); // another compaction is already running
         }
@@ -1926,7 +1985,7 @@ impl Engine {
             }
         }
         let _holding = Holding(&self.compaction_bytes);
-        let more = self.compact_inner(purge)?;
+        let more = self.compact_inner(purge, paced)?;
         // Ask for the rewrite only once this compaction no longer counts as
         // running: the compactor could otherwise wake, find it running, and
         // drop the request.
@@ -1938,18 +1997,34 @@ impl Engine {
     }
 
     /// Wipe the replaced runs no read holds any longer (secure deletion).
+    /// A caller waits here ([`Lsm::flush`], [`Lsm::compact`], a close), so
+    /// a paced wipe the background compactor is running finishes unpaced.
     fn wipe_replaced(&self) -> Result<()> {
+        let _urgent = crate::pace::Urgent::new(&self.gauge);
+        self.wipe_paced(&mut crate::pace::Pace::off())
+    }
+
+    /// As [`wipe_replaced`](Self::wipe_replaced), counting the zeros written
+    /// to `pace`.
+    fn wipe_paced(&self, pace: &mut crate::pace::Pace<'_>) -> Result<()> {
         match &self.graveyard {
             Some(graveyard) => graveyard
-                .wipe()
+                .wipe(pace)
                 .map_err(|e| Error::io("wipe a replaced run", e)),
             None => Ok(()),
         }
     }
 
+    /// The pace of a background compaction: the configured rate, given up
+    /// while the store holds twice the compaction trigger in runs or more.
+    fn pace(&self) -> crate::pace::Pace<'_> {
+        let bound = self.config.compaction_trigger_runs().saturating_mul(2);
+        crate::pace::Pace::new(&self.gauge, bound)
+    }
+
     /// Merge, and report whether the merge found a value file past the
     /// bound, which the next compaction is to rewrite.
-    fn compact_inner(&self, purge: bool) -> Result<bool> {
+    fn compact_inner(&self, purge: bool, paced: bool) -> Result<bool> {
         // Snapshot the runs to merge and the value files they point into.
         // Anything flushed after this stays newer than the output and is
         // preserved by the swap; its value file is its own, so it is not in
@@ -1981,6 +2056,11 @@ impl Engine {
         // Every file this compaction makes is removed unless the manifest
         // names the output, on an error and on a panic alike.
         let mut cleanup = self.cleanup(seq, &tmp, &final_path);
+        let mut pace = if paced {
+            self.pace()
+        } else {
+            crate::pace::Pace::off()
+        };
         let mut filter = bloom::builder(capacity);
         // The bytes each value file in the snapshot still holds for the
         // output: what the next manifest records as live. A file the output
@@ -2009,14 +2089,19 @@ impl Engine {
                     Record::Value(value) if self.separates(&value) => {
                         let ptr = out_values.append(&key, &value)?;
                         writer.push(&key, Stored::Pointer(ptr))?;
+                        pace.wrote(key.len() + value.len());
                     }
-                    Record::Value(value) => writer.push(&key, Stored::Value(&value))?,
+                    Record::Value(value) => {
+                        writer.push(&key, Stored::Value(&value))?;
+                        pace.wrote(key.len() + value.len());
+                    }
                     // The live values of a file being rewritten move to this
                     // compaction's value file.
                     Record::Pointer(ptr) if rewrite.contains(&ptr.file) => {
                         let value = resolve(&values, ptr, &key)?;
                         let ptr = out_values.append(&key, &value)?;
                         writer.push(&key, Stored::Pointer(ptr))?;
+                        pace.wrote(key.len() + value.len());
                     }
                     // Any other pointer is carried as it is; its value is
                     // not read.
@@ -2029,6 +2114,7 @@ impl Engine {
                         let live = kept.entry(ptr.file).or_insert(0);
                         *live = live.saturating_add(u64::from(ptr.len));
                         writer.push(&key, Stored::Pointer(ptr))?;
+                        pace.wrote(key.len());
                     }
                     Record::Tombstone => continue,
                 }
@@ -2131,6 +2217,7 @@ impl Engine {
                 file.mark_obsolete();
             }
             inner.runs = new_runs;
+            self.gauge.runs.store(inner.runs.len(), Ordering::Relaxed);
             // A file the merge found mostly garbage is rewritten by the next
             // compaction, which runs at once.
             let more = !self.to_rewrite(&new_values, false).is_empty();
@@ -2310,11 +2397,11 @@ fn compactor_loop(engine: &Engine) {
         // and the next trigger tries again.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if compact {
-                let _ran = engine.compact_once(false)?;
+                let _ran = engine.compact_paced(false, true)?;
             }
             // What a read still holds is queued when it lets go, which wakes
             // this loop again.
-            engine.wipe_replaced()
+            engine.wipe_paced(&mut engine.pace())
         }))
         .unwrap_or_else(|_| {
             Err(Error::io(
@@ -3470,3 +3557,7 @@ mod tests {
 #[cfg(test)]
 #[path = "vsep_tests.rs"]
 mod vsep_tests;
+
+#[cfg(test)]
+#[path = "pace_tests.rs"]
+mod pace_tests;

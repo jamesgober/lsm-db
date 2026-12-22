@@ -194,6 +194,8 @@ mod memtable;
 #[cfg(feature = "std")]
 mod merge;
 #[cfg(feature = "std")]
+mod pace;
+#[cfg(feature = "std")]
 mod record;
 #[cfg(feature = "std")]
 mod scan;
