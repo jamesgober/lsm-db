@@ -18,6 +18,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.15.0] - 2026-12-21
+
+Background compaction can be paced. Additions only: off by default, no format change, and nothing that was there moved.
+
+### Added
+
+- `LsmConfig::compaction_rate(bytes_per_sec)` and `LsmConfig::compaction_rate_bytes()`: the bytes per second background compaction writes at most, its merge output and its wipes (with `secure_delete`) together. `0`, the default, leaves it unpaced.
+- `Lsm::set_compaction_rate(bytes_per_sec)` and `Lsm::compaction_rate()`: change and read the rate while the store runs.
+
+Pacing gives way while the store has twice `compaction_trigger` runs or more, so writes faster than the rate keep the run count bounded, and for a compaction or wipe that `Lsm::compact`, `Lsm::flush`, or closing the store waits on. The crash and power-cut tests run with pacing on as well as off (`LSM_CRASH_COMPACTION_RATE`), and two new cases run paced background compaction, one with secure deletion and value files.
+
+---
+
 ## [1.14.0] - 2026-12-16
 
 Reads of keys without their values. Additions only: no format change, and nothing that was there moved.
@@ -808,7 +821,8 @@ Initial scaffold and repository bootstrap. No lsm-db logic yet &mdash; this rele
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.14.0...HEAD
+[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.15.0...HEAD
+[1.15.0]: https://github.com/jamesgober/lsm-db/compare/v1.14.0...v1.15.0
 [1.14.0]: https://github.com/jamesgober/lsm-db/compare/v1.13.2...v1.14.0
 [1.13.2]: https://github.com/jamesgober/lsm-db/compare/v1.13.1...v1.13.2
 [1.13.1]: https://github.com/jamesgober/lsm-db/compare/v1.13.0...v1.13.1

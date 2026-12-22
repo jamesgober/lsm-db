@@ -69,6 +69,9 @@ pub struct LsmConfig {
     value_separation: Option<usize>,
     /// The garbage share, in percent, at which a value file is rewritten.
     value_file_rewrite: u8,
+    /// The bytes per second background compaction writes at most; 0: as
+    /// fast as it can.
+    compaction_rate: u64,
 }
 
 /// A block cache that several engines share.
@@ -527,6 +530,57 @@ impl LsmConfig {
     pub const fn value_file_rewrite_percent(&self) -> u8 {
         self.value_file_rewrite
     }
+
+    /// Pace background compaction to at most `bytes_per_sec` bytes written
+    /// per second; `0` (the default) leaves it unpaced. Since 1.15.
+    ///
+    /// A compaction merges every run into one, so it writes about as much
+    /// as the store holds, and with [`secure_delete`](Self::secure_delete)
+    /// as much again to wipe the runs it replaced. Unpaced, that burst
+    /// competes for the disk with whatever else the process writes and
+    /// syncs: a database's commit log, for one. Paced, the compactor sleeps
+    /// whenever it is ahead of the rate, so the same bytes are spread over
+    /// a longer time. Both the merge's output (runs and value files) and the
+    /// compactor's wipes count.
+    ///
+    /// Pacing gives way rather than let reads degrade: while the store has
+    /// twice [`compaction_trigger`](Self::compaction_trigger) runs or more,
+    /// the compactor runs unpaced until it is back under. A compaction that
+    /// [`Lsm::compact`](crate::Lsm::compact) runs or waits for, one running
+    /// when the store closes, and wipes that [`Lsm::flush`](crate::Lsm::flush)
+    /// waits for are not paced either: a caller waits on them. Nothing on disk changes; the setting only decides when the
+    /// bytes are written. [`Lsm::set_compaction_rate`](crate::Lsm::set_compaction_rate)
+    /// changes it while the store runs.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_db::LsmConfig;
+    /// let config = LsmConfig::new().compaction_rate(32 << 20); // 32 MiB/s
+    /// assert_eq!(config.compaction_rate_bytes(), 32 << 20);
+    /// assert_eq!(LsmConfig::new().compaction_rate_bytes(), 0);
+    /// ```
+    #[inline]
+    #[must_use]
+    pub const fn compaction_rate(mut self, bytes_per_sec: u64) -> Self {
+        self.compaction_rate = bytes_per_sec;
+        self
+    }
+
+    /// The [`compaction_rate`](Self::compaction_rate) in bytes per second;
+    /// `0` when compaction is not paced. Since 1.15.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsm_db::LsmConfig;
+    /// assert_eq!(LsmConfig::new().compaction_rate(1 << 20).compaction_rate_bytes(), 1 << 20);
+    /// ```
+    #[inline]
+    #[must_use]
+    pub const fn compaction_rate_bytes(&self) -> u64 {
+        self.compaction_rate
+    }
 }
 
 impl Default for LsmConfig {
@@ -542,6 +596,7 @@ impl Default for LsmConfig {
             secure_delete: false,
             value_separation: None,
             value_file_rewrite: DEFAULT_VALUE_FILE_REWRITE,
+            compaction_rate: 0,
         }
     }
 }
