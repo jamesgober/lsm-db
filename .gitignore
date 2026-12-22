@@ -43,3 +43,6 @@ Homestead.json
 
 # Cargo lock (libraries don't commit lock)
 Cargo.lock
+# Except the compat crate's: it pins lsm-db 1.12.1, which is yanked and
+# resolves only from a lockfile.
+!compat/Cargo.lock
