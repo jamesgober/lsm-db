@@ -111,10 +111,16 @@ fn write(db: &Lsm, ops: &[(&'static str, Option<Vec<u8>>)]) -> Result<(), Error>
 
 /// Take the manifest away for good.
 fn lose_manifest(dir: &Path) -> Result<(), String> {
-    match fs::remove_file(dir.join("MANIFEST")) {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(format!("lose the manifest: {e}")),
-        _ => Ok(()),
+    // A manifest written through two names may be under either of them.
+    for name in ["MANIFEST", "MANIFEST.next"] {
+        match fs::remove_file(dir.join(name)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(format!("lose {name}: {e}"));
+            }
+            _ => {}
+        }
     }
+    Ok(())
 }
 
 /// What the store holds, read by a scan and by a `get` of every key the
@@ -307,7 +313,12 @@ impl Case {
     fn open(&self, dir: &Path) -> Result<Option<Lsm>, String> {
         let lost = match self.entry {
             Entry::Open => false,
-            Entry::RebuildIfLost => fs::metadata(dir.join("MANIFEST")).is_err(),
+            // A `MANIFEST.next` without `MANIFEST` is the manifest, which
+            // an open (and a rebuild) puts in place: not lost.
+            Entry::RebuildIfLost => {
+                fs::metadata(dir.join("MANIFEST")).is_err()
+                    && fs::metadata(dir.join("MANIFEST.next")).is_err()
+            }
             Entry::Lost => {
                 lose_manifest(dir)?;
                 true

@@ -749,7 +749,9 @@ impl Lsm {
     ///
     /// - [`Error::InvalidInput`] if `dir` has a manifest that reads and whose
     ///   runs all exist: there is nothing to rebuild, and a rebuild would
-    ///   bring back run files that the manifest dropped.
+    ///   bring back run files that the manifest dropped. A `MANIFEST.next`
+    ///   that a crash left in place of a missing `MANIFEST` is the manifest:
+    ///   it is put in place first, as an open does, and counts here.
     /// - [`Error::Corruption`] if a run file fails its checks; the error names
     ///   it (since 1.13.2). Nothing is written, so the file can be moved aside
     ///   and the rebuild run again.
@@ -2575,6 +2577,41 @@ mod tests {
         drop(db);
         let db = Lsm::open(dir.path()).unwrap();
         assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+    }
+
+    /// No `MANIFEST`, and a `MANIFEST.next` that is damaged or cut inside a
+    /// line (a crash never leaves one: it is renamed there only once
+    /// written and synced). The open refuses and removes no run; a rebuild
+    /// rebuilds (it does not answer that the manifest is intact) and brings
+    /// back every record.
+    #[test]
+    fn test_a_damaged_manifest_next_alone_is_refused_and_rebuilt() {
+        let whole = {
+            let dir = manifest_name_lost();
+            fs::read_to_string(dir.path().join(manifest::MANIFEST_NEXT)).unwrap()
+        };
+        let cut = whole.trim_end_matches('\n');
+        let cut = &cut[..cut.len() - 3];
+        for (case, text) in [("garbage", "garbage\n"), ("cut", cut)] {
+            let dir = manifest_name_lost();
+            fs::write(dir.path().join(manifest::MANIFEST_NEXT), text).unwrap();
+            let runs: Vec<String> = names_but_lock(dir.path())
+                .into_iter()
+                .filter(|n| manifest::seq_of(n).is_some())
+                .collect();
+            assert_eq!(runs.len(), 2, "{case}");
+            assert!(
+                matches!(Lsm::open(dir.path()), Err(Error::Corruption { .. })),
+                "{case}"
+            );
+            for run in &runs {
+                assert!(dir.path().join(run).exists(), "{case}: {run}");
+            }
+            assert_eq!(Lsm::rebuild_manifest(dir.path()).unwrap(), 2, "{case}");
+            let db = Lsm::open(dir.path()).unwrap();
+            assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()), "{case}");
+            assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()), "{case}");
+        }
     }
 
     /// Before 1.16 the same crash left the manifest as `MANIFEST.tmp`. It is
