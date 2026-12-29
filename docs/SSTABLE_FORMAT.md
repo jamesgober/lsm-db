@@ -361,8 +361,26 @@ authority on which runs are live and in what order; a run's filename does not by
 itself imply liveness or recency.
 
 The manifest is rewritten on every flush and compaction by writing
-`MANIFEST.tmp`, `fsync`ing it, and renaming it over `MANIFEST`. The rename is the
-atomic commit point.
+`MANIFEST.tmp`, `fsync`ing it, renaming it to `MANIFEST.next`, and renaming that
+over `MANIFEST`. The rename over `MANIFEST` is the atomic commit point.
+
+Where a rename over a file is two steps (NTFS and FAT remove the old file
+first), a crash between them leaves no `MANIFEST` and the new manifest whole as
+`MANIFEST.next`, which is then the manifest. An open, and every install before
+it creates `MANIFEST.tmp`, first renames a `MANIFEST.next` that has no `MANIFEST`
+and no `MANIFEST.tmp` beside it to `MANIFEST`.
+
+Any other `MANIFEST.next` is stale and is never read. One beside `MANIFEST` is
+from an install that did not finish. One beside a `MANIFEST.tmp` with no
+`MANIFEST` was left by an older version, which ignores it, wrote a newer manifest
+through `MANIFEST.tmp` and was cut in its rename; the open refuses that store
+with nothing deleted. A stale `MANIFEST.next` is removed, and the removal
+synced, before anything that could leave it alone: an install removes it before
+it creates `MANIFEST.tmp`, and a rebuild before it moves `MANIFEST` away.
+
+(Since 1.16. Before, `MANIFEST.tmp` was renamed straight over `MANIFEST`, and
+that crash left `MANIFEST.tmp` whole and no `MANIFEST`: the store was refused
+until `MANIFEST.tmp` was renamed to `MANIFEST` by hand.)
 
 ---
 
@@ -378,13 +396,15 @@ A database is a directory containing:
 - `LOCK`: held by the open handle (since 1.4). Its content is the owner's
   process id, for information.
 - `MANIFEST.old`: a manifest replaced by a rebuild (since 1.4).
+- `MANIFEST.next`: a manifest between its two renames (since 1.16; above).
 - `*.tmp` — transient files mid-write; never live.
 
 Every store writes its `MANIFEST` when it is created (since 1.3). On open, an
 implementation MUST:
 
 1. Take the directory lock, and fail if another handle holds it.
-2. Load `MANIFEST`. Only a manifest that does not exist is missing; any other
+2. Load `MANIFEST`, or with none, `MANIFEST.next`, renaming it to `MANIFEST`.
+   Only a manifest that does not exist under either name is missing; any other
    failure to read it is an error. When it is missing, the directory is a new,
    empty database only if it holds nothing but `LOCK`, `*.tmp` files, and
    `wal.log` (a store from before 1.3 that never flushed may have only a log);

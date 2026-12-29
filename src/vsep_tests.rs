@@ -500,7 +500,9 @@ const FLUSH_POINTS: &[&str] = &[
     "write flushed run",
     "install flushed run",
     "sync directory",
+    "write manifest",
     "install manifest",
+    "rename manifest over the old one",
     "sync manifest directory",
 ];
 
@@ -511,7 +513,9 @@ const COMPACTION_POINTS: &[&str] = &[
     "write compacted run",
     "install compacted run",
     "sync directory",
+    "write manifest",
     "install manifest",
+    "rename manifest over the old one",
     "sync manifest directory",
 ];
 
@@ -520,7 +524,7 @@ const COMPACTION_POINTS: &[&str] = &[
 /// the next flush succeeds.
 #[test]
 fn test_a_failed_flush_leaves_no_value_file() {
-    for &point in &FLUSH_POINTS[..6] {
+    for &point in &FLUSH_POINTS[..8] {
         let dir = tempfile::tempdir().unwrap();
         let db = Lsm::open_with(dir.path(), config()).unwrap();
         let mut model = Model::new();
@@ -545,7 +549,7 @@ fn test_a_failed_flush_leaves_no_value_file() {
 
 #[test]
 fn test_a_failed_rewrite_leaves_the_files_as_they_were() {
-    for &point in &COMPACTION_POINTS[..6] {
+    for &point in &COMPACTION_POINTS[..8] {
         let dir = tempfile::tempdir().unwrap();
         let (db, model) = garbage_store(dir.path(), config());
         let before = names(dir.path());
@@ -766,7 +770,7 @@ fn test_value_files_are_durable_before_their_runs() {
     let _ = crate::fault::take_trace();
     db.compact_now().unwrap();
     let trace = crate::fault::take_trace();
-    for pair in COMPACTION_POINTS[..6].windows(2) {
+    for pair in COMPACTION_POINTS[..8].windows(2) {
         assert!(
             position(&trace, pair[0]) < position(&trace, pair[1]),
             "{trace:?}"

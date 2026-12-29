@@ -11,7 +11,8 @@
 //!
 //! - Rust 1.89 and later, every platform: `File::try_lock`, an advisory lock
 //!   (`flock` on Unix, `LockFileEx` on Windows) that the operating system
-//!   releases when the process ends, however it ends.
+//!   releases when the process ends, however it ends. The handle unlocks it
+//!   when it is dropped, before the file closes (since 1.16).
 //! - Windows before 1.89: the lock file is opened sharing only delete access,
 //!   so the system refuses every other open that reads or writes it until
 //!   this handle closes. (Delete is shared so the directory can still be
@@ -206,6 +207,21 @@ fn process_is_alive(pid: u32) -> bool {
     }
 }
 
+#[cfg(all(lsm_file_lock, not(outage)))]
+impl Drop for DirLock {
+    #[allow(clippy::incompatible_msrv)]
+    fn drop(&mut self) {
+        // Closing the file is not enough. On Unix the lock belongs to the
+        // open file, and a child process the program starts holds a copy of
+        // every open file from its start until it runs its program, so a
+        // reopen right after this handle closed could find the directory
+        // still held (it waited up to `HELD_WAIT` for that, then failed).
+        // Unlocking lets go for every copy at once. If it fails, the close
+        // that follows still lets go once the copies are gone.
+        let _ = self._file.unlock();
+    }
+}
+
 #[cfg(all(not(lsm_file_lock), not(outage), unix))]
 impl Drop for DirLock {
     fn drop(&mut self) {
@@ -266,6 +282,22 @@ mod tests {
         let again = DirLock::acquire(dir.path());
         release.join().unwrap();
         assert!(again.is_ok(), "{again:?}");
+    }
+
+    /// Since 1.16 a dropped handle unlocks before it closes, so a copy of
+    /// the lock file still open (and never closed here) does not keep the
+    /// directory held: a reopen at once succeeds, without the wait.
+    #[cfg(lsm_file_lock)]
+    #[test]
+    fn test_a_copy_of_the_lock_file_does_not_hold_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = DirLock::acquire(dir.path()).unwrap();
+        let copy = first._file.try_clone().unwrap();
+        drop(first);
+        let again = DirLock::acquire(dir.path());
+        assert!(again.is_ok(), "{again:?}");
+        drop(copy);
+        drop(again);
     }
 
     #[test]

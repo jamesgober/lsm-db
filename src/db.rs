@@ -37,7 +37,7 @@ use crate::durability::Durability;
 use crate::error::{Error, Result};
 use crate::format::{self, Stored, ValuePtr};
 use crate::lock::{DirLock, LOCK_FILE};
-use crate::manifest::{self, Manifest, ValueMeta};
+use crate::manifest::{self, Installed, Manifest, ValueMeta};
 use crate::memory::{MemoryUsage, ValueSpace};
 use crate::memtable::MemTable;
 use crate::merge::Merge;
@@ -317,6 +317,15 @@ fn check_new_store(dir: &Path) -> Result<()> {
         let entry = entry.map_err(|e| Error::io("read directory entry", e))?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        if name == manifest::MANIFEST_NEXT {
+            // Read in place of a missing MANIFEST, except beside a
+            // MANIFEST.tmp, which an older version left with the newer one.
+            return Err(Error::corruption(
+                "MANIFEST is missing, and MANIFEST.next is not taken beside MANIFEST.tmp, which an \
+                 older version wrote last; rename MANIFEST.tmp to MANIFEST, or rebuild it with \
+                 Lsm::rebuild_manifest",
+            ));
+        }
         if manifest::seq_of(&name).is_some() || vlog::seq_of(&name).is_some() {
             return Err(Error::corruption(
                 "MANIFEST is missing but run files exist; restore it from a backup or rebuild it \
@@ -421,6 +430,12 @@ impl Lsm {
         // Without the `durability` feature, a log this build cannot replay
         // refuses the open.
         Durability::check(&dir)?;
+        // A crash between the two renames of a manifest install, where a
+        // rename over a file is two steps, left the manifest as
+        // `MANIFEST.next` only. It is put in place before anything else
+        // changes, so the orphan sweep below and every later install find it
+        // under its name.
+        Manifest::put_next_in_place(&dir)?;
         let manifest = Manifest::load(&dir)?;
         if manifest.is_none() {
             // Every store writes its manifest when it is created, so a
@@ -734,7 +749,9 @@ impl Lsm {
     ///
     /// - [`Error::InvalidInput`] if `dir` has a manifest that reads and whose
     ///   runs all exist: there is nothing to rebuild, and a rebuild would
-    ///   bring back run files that the manifest dropped.
+    ///   bring back run files that the manifest dropped. A `MANIFEST.next`
+    ///   that a crash left in place of a missing `MANIFEST` is the manifest:
+    ///   it is put in place first, as an open does, and counts here.
     /// - [`Error::Corruption`] if a run file fails its checks; the error names
     ///   it (since 1.13.2). Nothing is written, so the file can be moved aside
     ///   and the rebuild run again.
@@ -766,6 +783,7 @@ impl Lsm {
     pub fn rebuild_manifest(dir: impl AsRef<Path>) -> Result<usize> {
         let dir = dir.as_ref();
         let _lock = DirLock::acquire(dir)?;
+        Manifest::put_next_in_place(dir)?;
 
         let mut was_separated = false;
         match Manifest::load(dir) {
@@ -841,10 +859,17 @@ impl Lsm {
             None
         };
 
+        // A `MANIFEST.next` still here is stale (it was not put in place
+        // above): it goes, durably, before `MANIFEST` is moved away, which
+        // would leave it alone for the next open to take.
+        manifest::remove_stale_next(dir)?;
         let current = dir.join(manifest::MANIFEST);
         match fs::metadata(&current) {
-            Ok(_) => fs::rename(&current, dir.join(MANIFEST_OLD))
-                .map_err(|e| Error::io("keep the old manifest", e))?,
+            Ok(_) => {
+                fs::rename(&current, dir.join(MANIFEST_OLD))
+                    .map_err(|e| Error::io("keep the old manifest", e))?;
+                crate::fault::check("move the old manifest away")?;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(Error::io("stat manifest", e)),
         }
@@ -1780,7 +1805,16 @@ impl Engine {
                 },
             );
         }
-        self.install_manifest(&new_runs, &new_values)?;
+        match self.install_manifest(&new_runs, &new_values) {
+            Ok(()) => {}
+            Err(Installed::No(err)) => return Err(err),
+            // The new manifest may be the one on disk (as `MANIFEST.next`):
+            // the run stays, as after a failed directory sync below.
+            Err(Installed::Unsure(err)) => {
+                cleanup.disarm();
+                return Err(err);
+            }
+        }
         // The manifest on disk names the run now, so its files stay whatever
         // happens next. If the directory sync fails the flush still fails and
         // the memtable is kept: the next flush writes it again and its
@@ -1882,7 +1916,11 @@ impl Engine {
 
     /// Install a manifest naming `runs` and, in a store that separates
     /// values, `values`.
-    fn install_manifest(&self, runs: &[Arc<SsTable>], values: &ValueSet) -> Result<()> {
+    fn install_manifest(
+        &self,
+        runs: &[Arc<SsTable>],
+        values: &ValueSet,
+    ) -> std::result::Result<(), Installed> {
         let names: Vec<String> = runs.iter().map(|r| r.file_name()).collect();
         let metas: Option<Vec<ValueMeta>> = self.separated.then(|| {
             values
@@ -2201,7 +2239,16 @@ impl Engine {
 
             // The manifest rename is the commit point. If it fails the output
             // is removed and the live set is unchanged.
-            self.install_manifest(&new_runs, &new_values)?;
+            match self.install_manifest(&new_runs, &new_values) {
+                Ok(()) => {}
+                Err(Installed::No(err)) => return Err(err),
+                // The new manifest may be the one on disk: the output stays,
+                // as after a failed directory sync below.
+                Err(Installed::Unsure(err)) => {
+                    cleanup.disarm();
+                    return Err(err);
+                }
+            }
             // From here the manifest on disk names the output, so it stays.
             // A failed directory sync leaves the live set unchanged in memory:
             // the inputs stay live, and the next manifest written names them
@@ -2481,6 +2528,387 @@ mod tests {
         (dir, db)
     }
 
+    /// A store with two flushed runs, its manifest moved to `MANIFEST.next`
+    /// and no `MANIFEST`: what a crash in the rename over the manifest
+    /// leaves where that rename is two steps.
+    fn manifest_name_lost() -> tempfile::TempDir {
+        let (dir, db) = db_no_autocompact();
+        db.put(b"a", b"1").unwrap();
+        db.flush().unwrap();
+        db.put(b"b", b"2").unwrap();
+        db.flush().unwrap();
+        drop(db);
+        fs::rename(
+            dir.path().join(manifest::MANIFEST),
+            dir.path().join(manifest::MANIFEST_NEXT),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn names_but_lock(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != LOCK_FILE)
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn test_a_lost_manifest_name_is_taken_from_manifest_next() {
+        let dir = manifest_name_lost();
+        let runs: Vec<String> = names_but_lock(dir.path())
+            .into_iter()
+            .filter(|n| manifest::seq_of(n).is_some())
+            .collect();
+        assert_eq!(runs.len(), 2);
+
+        let db = Lsm::open(dir.path()).unwrap();
+        assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()));
+        assert!(dir.path().join(manifest::MANIFEST).exists());
+        assert!(!dir.path().join(manifest::MANIFEST_NEXT).exists());
+        // Nothing was swept: both runs are still there.
+        for run in &runs {
+            assert!(dir.path().join(run).exists(), "{run}");
+        }
+        drop(db);
+        let db = Lsm::open(dir.path()).unwrap();
+        assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+    }
+
+    /// No `MANIFEST`, and a `MANIFEST.next` that is damaged or cut inside a
+    /// line (a crash never leaves one: it is renamed there only once
+    /// written and synced). The open refuses and removes no run; a rebuild
+    /// rebuilds (it does not answer that the manifest is intact) and brings
+    /// back every record.
+    #[test]
+    fn test_a_damaged_manifest_next_alone_is_refused_and_rebuilt() {
+        let whole = {
+            let dir = manifest_name_lost();
+            fs::read_to_string(dir.path().join(manifest::MANIFEST_NEXT)).unwrap()
+        };
+        let cut = whole.trim_end_matches('\n');
+        let cut = &cut[..cut.len() - 3];
+        for (case, text) in [("garbage", "garbage\n"), ("cut", cut)] {
+            let dir = manifest_name_lost();
+            fs::write(dir.path().join(manifest::MANIFEST_NEXT), text).unwrap();
+            let runs: Vec<String> = names_but_lock(dir.path())
+                .into_iter()
+                .filter(|n| manifest::seq_of(n).is_some())
+                .collect();
+            assert_eq!(runs.len(), 2, "{case}");
+            assert!(
+                matches!(Lsm::open(dir.path()), Err(Error::Corruption { .. })),
+                "{case}"
+            );
+            for run in &runs {
+                assert!(dir.path().join(run).exists(), "{case}: {run}");
+            }
+            assert_eq!(Lsm::rebuild_manifest(dir.path()).unwrap(), 2, "{case}");
+            let db = Lsm::open(dir.path()).unwrap();
+            assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()), "{case}");
+            assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()), "{case}");
+        }
+    }
+
+    /// Before 1.16 the same crash left the manifest as `MANIFEST.tmp`. It is
+    /// not taken: the open refuses, and nothing is deleted.
+    #[test]
+    fn test_a_lost_manifest_name_beside_manifest_tmp_alone_is_refused_and_kept() {
+        let dir = manifest_name_lost();
+        fs::rename(
+            dir.path().join(manifest::MANIFEST_NEXT),
+            dir.path().join("MANIFEST.tmp"),
+        )
+        .unwrap();
+        let before = names_but_lock(dir.path());
+        assert!(matches!(
+            Lsm::open(dir.path()),
+            Err(Error::Corruption { .. })
+        ));
+        assert_eq!(names_but_lock(dir.path()), before);
+    }
+
+    /// A manifest naming no run (a compaction to nothing) left as
+    /// `MANIFEST.next`: the open takes it, `next_seq` included, so run names
+    /// are not handed out again.
+    #[test]
+    fn test_a_lost_manifest_name_with_no_runs_keeps_the_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(Lsm::open(dir.path()).unwrap());
+        Manifest::store(dir.path(), 7, &[], None).unwrap();
+        fs::rename(
+            dir.path().join(manifest::MANIFEST),
+            dir.path().join(manifest::MANIFEST_NEXT),
+        )
+        .unwrap();
+        // With no run or value file the directory would pass as a new store.
+        assert!(matches!(
+            check_new_store(dir.path()),
+            Err(Error::Corruption { .. })
+        ));
+        drop(Lsm::open(dir.path()).unwrap());
+        assert_eq!(Manifest::load(dir.path()).unwrap().unwrap().next_seq, 7);
+        assert!(!dir.path().join(manifest::MANIFEST_NEXT).exists());
+    }
+
+    /// A `MANIFEST.next` beside `MANIFEST` is from an install that did not
+    /// finish: `MANIFEST` is the manifest, and the next install removes the
+    /// leftover.
+    #[test]
+    fn test_a_manifest_next_beside_manifest_is_from_an_unfinished_install() {
+        let (dir, db) = db_no_autocompact();
+        db.put(b"a", b"1").unwrap();
+        db.flush().unwrap();
+        drop(db);
+        fs::write(
+            dir.path().join(manifest::MANIFEST_NEXT),
+            Manifest::render(99, &[], None),
+        )
+        .unwrap();
+
+        let db = Lsm::open(dir.path()).unwrap();
+        assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+        db.put(b"b", b"2").unwrap();
+        db.flush().unwrap();
+        assert!(!dir.path().join(manifest::MANIFEST_NEXT).exists());
+        drop(db);
+        let db = Lsm::open(dir.path()).unwrap();
+        assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()));
+    }
+
+    /// An install stopped between its renames (`MANIFEST` and a
+    /// `MANIFEST.next`), then a version before 1.16, which ignores
+    /// `MANIFEST.next`, wrote a newer manifest through `MANIFEST.tmp` and was
+    /// cut inside its rename over `MANIFEST`. The stale `MANIFEST.next` is
+    /// not taken: the store is refused as that version refused it, and
+    /// nothing is deleted, `MANIFEST.tmp` included.
+    #[test]
+    fn test_a_stale_manifest_next_beside_manifest_tmp_is_not_taken() {
+        let dir = manifest_name_lost();
+        // The newer manifest, as the older version wrote it, in MANIFEST.tmp;
+        // the stale one names no run.
+        fs::rename(
+            dir.path().join(manifest::MANIFEST_NEXT),
+            dir.path().join("MANIFEST.tmp"),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(manifest::MANIFEST_NEXT),
+            Manifest::render(1, &[], None),
+        )
+        .unwrap();
+        let before = names_but_lock(dir.path());
+        assert!(Manifest::load(dir.path()).unwrap().is_none());
+        assert!(matches!(
+            Lsm::open(dir.path()),
+            Err(Error::Corruption { .. })
+        ));
+        assert_eq!(names_but_lock(dir.path()), before);
+
+        // With no run file either, it is not taken for a new store.
+        let empty = tempfile::tempdir().unwrap();
+        fs::write(
+            empty.path().join(manifest::MANIFEST_NEXT),
+            Manifest::render(5, &[], None),
+        )
+        .unwrap();
+        fs::write(
+            empty.path().join("MANIFEST.tmp"),
+            Manifest::render(9, &[], None),
+        )
+        .unwrap();
+        let before = names_but_lock(empty.path());
+        assert!(matches!(
+            Lsm::open(empty.path()),
+            Err(Error::Corruption { .. })
+        ));
+        assert_eq!(names_but_lock(empty.path()), before);
+    }
+
+    /// A store with three flushed runs (keys a, b, c) and a stale
+    /// `MANIFEST.next` naming only the oldest, from an install that stopped
+    /// between its renames. Returns the run file names.
+    fn store_with_a_stale_manifest_next(dir: &Path) -> Vec<String> {
+        let db = Lsm::open_with(dir, LsmConfig::new().compaction_trigger(usize::MAX)).unwrap();
+        for key in [b"a", b"b", b"c"] {
+            db.put(key, b"v").unwrap();
+            db.flush().unwrap();
+        }
+        drop(db);
+        let mut runs: Vec<String> = names_but_lock(dir)
+            .into_iter()
+            .filter(|n| manifest::seq_of(n).is_some())
+            .collect();
+        runs.sort();
+        assert_eq!(runs.len(), 3);
+        fs::write(
+            dir.join(manifest::MANIFEST_NEXT),
+            Manifest::render(1, &runs[..1], None),
+        )
+        .unwrap();
+        runs
+    }
+
+    /// State A: a damaged `MANIFEST` beside the stale `MANIFEST.next`.
+    fn state_a(dir: &Path) -> Vec<String> {
+        let runs = store_with_a_stale_manifest_next(dir);
+        fs::write(dir.join(manifest::MANIFEST), "garbage\n").unwrap();
+        runs
+    }
+
+    /// State B: no `MANIFEST`, the stale `MANIFEST.next`, and a newer
+    /// manifest in `MANIFEST.tmp`, as an older version leaves it.
+    fn state_b(dir: &Path) -> Vec<String> {
+        let runs = store_with_a_stale_manifest_next(dir);
+        fs::rename(dir.join(manifest::MANIFEST), dir.join("MANIFEST.tmp")).unwrap();
+        runs
+    }
+
+    /// After a failed rebuild: every run is still there, the open refuses,
+    /// and a second rebuild brings back every record.
+    fn check_after_a_failed_rebuild(dir: &Path, runs: &[String], case: &str) {
+        for run in runs {
+            assert!(dir.join(run).exists(), "{case}: {run} removed");
+        }
+        let opened = Lsm::open(dir);
+        assert!(opened.is_err(), "{case}: the open took a stale manifest");
+        drop(opened);
+        for run in runs {
+            assert!(dir.join(run).exists(), "{case}: {run} removed at the open");
+        }
+        assert_eq!(Lsm::rebuild_manifest(dir).unwrap(), 3, "{case}");
+        let db = Lsm::open(dir).unwrap();
+        for key in [b"a", b"b", b"c"] {
+            assert_eq!(db.get(key).unwrap(), Some(b"v".to_vec()), "{case}");
+        }
+    }
+
+    /// A rebuild of state A cut just after it moved `MANIFEST` away: the
+    /// stale `MANIFEST.next` must not be left alone for the open to take.
+    #[test]
+    fn test_a_rebuild_cut_after_moving_the_manifest_leaves_no_stale_next_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = state_a(dir.path());
+        crate::fault::arm("move the old manifest away");
+        assert!(Lsm::rebuild_manifest(dir.path()).is_err());
+        check_after_a_failed_rebuild(dir.path(), &runs, "A, cut after the move");
+    }
+
+    /// A rebuild of state A whose temporary manifest cannot be written.
+    #[test]
+    fn test_a_rebuild_of_a_damaged_manifest_that_fails_to_write_takes_no_stale_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = state_a(dir.path());
+        crate::fault::arm("write manifest");
+        assert!(Lsm::rebuild_manifest(dir.path()).is_err());
+        check_after_a_failed_rebuild(dir.path(), &runs, "A, failed write");
+    }
+
+    /// A rebuild of state B whose temporary manifest cannot be written.
+    #[test]
+    fn test_a_rebuild_beside_manifest_tmp_that_fails_to_write_takes_no_stale_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = state_b(dir.path());
+        crate::fault::arm("write manifest");
+        assert!(Lsm::rebuild_manifest(dir.path()).is_err());
+        check_after_a_failed_rebuild(dir.path(), &runs, "B, failed write");
+    }
+
+    /// Both rebuilds without a fault bring back every record and leave no
+    /// `MANIFEST.next`.
+    #[test]
+    fn test_rebuilds_beside_a_stale_manifest_next_bring_back_every_record() {
+        for (case, state) in [("A", state_a as fn(&Path) -> Vec<String>), ("B", state_b)] {
+            let dir = tempfile::tempdir().unwrap();
+            let _ = state(dir.path());
+            assert_eq!(Lsm::rebuild_manifest(dir.path()).unwrap(), 3, "{case}");
+            assert!(!dir.path().join(manifest::MANIFEST_NEXT).exists(), "{case}");
+            let db = Lsm::open(dir.path()).unwrap();
+            for key in [b"a", b"b", b"c"] {
+                assert_eq!(db.get(key).unwrap(), Some(b"v".to_vec()), "{case}");
+            }
+        }
+    }
+
+    /// A rename over the manifest that took place and then reported an
+    /// error (a network drive can): the new manifest is in place, so the
+    /// run it names must stay.
+    #[test]
+    fn test_a_rename_over_the_manifest_that_reports_an_error_after_it_happened_keeps_the_run() {
+        let (dir, db) = db_no_autocompact();
+        db.put(b"a", b"1").unwrap();
+        manifest::rename_then_fail();
+        assert!(db.flush().is_err());
+        let named = Manifest::load(dir.path()).unwrap().unwrap().runs;
+        assert_eq!(named.len(), 1);
+        assert!(dir.path().join(&named[0]).exists());
+        drop(db);
+        let db = Lsm::open(dir.path()).unwrap();
+        assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+    }
+
+    /// A rename over the manifest that removed the old one and then failed:
+    /// tried once more, and the flush succeeds.
+    #[test]
+    fn test_a_rename_over_the_manifest_stopped_halfway_is_tried_again() {
+        let (dir, db) = db_no_autocompact();
+        db.put(b"a", b"1").unwrap();
+        manifest::cut_renames(1);
+        db.flush().unwrap();
+        assert!(dir.path().join(manifest::MANIFEST).exists());
+        assert!(!dir.path().join(manifest::MANIFEST_NEXT).exists());
+        drop(db);
+        assert_eq!(
+            Lsm::open(dir.path()).unwrap().get(b"a").unwrap(),
+            Some(b"1".to_vec())
+        );
+    }
+
+    /// The same, failing again: the flush fails, but the run the new
+    /// manifest names is kept, and the next flush (or a reopen) puts that
+    /// manifest in place first.
+    #[test]
+    fn test_a_failed_rename_that_lost_the_manifest_keeps_the_run() {
+        let (dir, db) = db_no_autocompact();
+        db.put(b"a", b"1").unwrap();
+        manifest::cut_renames(2);
+        assert!(db.flush().is_err());
+        assert!(!dir.path().join(manifest::MANIFEST).exists());
+        assert!(dir.path().join(manifest::MANIFEST_NEXT).exists());
+        let named = Manifest::load(dir.path()).unwrap().unwrap().runs;
+        assert_eq!(named.len(), 1);
+        assert!(dir.path().join(&named[0]).exists());
+        assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+
+        db.put(b"b", b"2").unwrap();
+        db.flush().unwrap();
+        assert!(dir.path().join(manifest::MANIFEST).exists());
+        assert!(!dir.path().join(manifest::MANIFEST_NEXT).exists());
+        drop(db);
+        let db = Lsm::open(dir.path()).unwrap();
+        assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()));
+    }
+
+    /// Stopped in the same place and the process ended: the reopen takes
+    /// `MANIFEST.next`, which names the run.
+    #[test]
+    fn test_a_failed_rename_that_lost_the_manifest_is_put_in_place_at_open() {
+        let (dir, db) = db_no_autocompact();
+        db.put(b"a", b"1").unwrap();
+        manifest::cut_renames(2);
+        assert!(db.flush().is_err());
+        drop(db);
+        let db = Lsm::open(dir.path()).unwrap();
+        assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+        assert!(dir.path().join(manifest::MANIFEST).exists());
+        assert!(!dir.path().join(manifest::MANIFEST_NEXT).exists());
+    }
+
     /// Every step of a flush before the manifest commit, failed once: the
     /// flush returns the error, every write stays readable from the live
     /// handle, the next flush succeeds, and a reopen finds the data. Each
@@ -2491,7 +2919,9 @@ mod tests {
             "write flushed run",
             "install flushed run",
             "sync directory",
+            "write manifest",
             "install manifest",
+            "rename manifest over the old one",
         ] {
             let (dir, db) = db_no_autocompact();
             db.put(b"before", b"1").unwrap();
