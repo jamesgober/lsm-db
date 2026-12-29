@@ -21,6 +21,14 @@
 //! crash left a store that refused to open until `MANIFEST.tmp` was renamed
 //! by hand.
 //!
+//! A `MANIFEST.next` that is not put in place (one beside `MANIFEST`, or
+//! beside a `MANIFEST.tmp`) is stale, and the rule is: **a stale
+//! `MANIFEST.next` is removed, durably, before anything that could leave it
+//! alone**: moving `MANIFEST` away (a rebuild), and creating or removing
+//! `MANIFEST.tmp` (an install). Left alone, it would be taken by the next
+//! open as the manifest, and the orphan sweep would remove the runs it does
+//! not name.
+//!
 //! ## Format (text, line-oriented)
 //!
 //! ```text
@@ -97,6 +105,16 @@ thread_local! {
     /// How many renames over the manifest on this thread still lose the old
     /// name and then fail, as a two-step rename that stopped halfway.
     static CUT_RENAMES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Whether the next rename over the manifest on this thread happens and
+    /// then reports an error, as a network drive can.
+    static RENAME_THEN_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make the next rename over the manifest on this thread take place and
+/// then return an error.
+#[cfg(test)]
+pub(crate) fn rename_then_fail() {
+    RENAME_THEN_FAIL.with(|fail| fail.set(true));
 }
 
 /// Make the next `count` renames over the manifest on this thread remove
@@ -117,7 +135,29 @@ fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
         let _ = fs::remove_file(to);
         return Err(std::io::Error::other("the rename stopped halfway"));
     }
+    #[cfg(test)]
+    if RENAME_THEN_FAIL.with(|fail| fail.replace(false)) {
+        fs::rename(from, to)?;
+        return Err(std::io::Error::other(
+            "the rename took place and reported an error",
+        ));
+    }
     fs::rename(from, to)
+}
+
+/// Remove a `MANIFEST.next` in `dir`, and make the removal durable. Called
+/// only once [`Manifest::put_next_in_place`] has left one there, which makes
+/// it stale (see the module docs for when it must run).
+///
+/// # Errors
+///
+/// [`Error::Io`] when it cannot be removed or the removal synced.
+pub(crate) fn remove_stale_next(dir: &Path) -> Result<()> {
+    match fs::remove_file(dir.join(MANIFEST_NEXT)) {
+        Ok(()) => crate::fault::sync_dir(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io("remove a stale manifest", e)),
+    }
 }
 
 /// Whether `path` names anything. Any error but "not found" is returned, so
@@ -309,9 +349,11 @@ impl Manifest {
     ///
     /// A lone `MANIFEST.next` is put in place first, as an open does: a
     /// failed install in this process can leave one, and it is then the only
-    /// manifest, which must not be removed. A `MANIFEST.next` beside
-    /// `MANIFEST` is from an install that stopped between its renames, older
-    /// than this one; it is removed, so the first rename is to a free name.
+    /// manifest, which must not be removed. A `MANIFEST.next` still there
+    /// after that is stale (beside `MANIFEST`, or beside a `MANIFEST.tmp` an
+    /// older version wrote) and is removed, durably, before `MANIFEST.tmp` is
+    /// created: an error writing it removes it again, and must not leave the
+    /// stale one alone. The first rename is then to a free name.
     ///
     /// Cost: one more rename per manifest written, and one failed removal;
     /// both at a flush or compaction's commit, not per write.
@@ -332,27 +374,25 @@ impl Manifest {
     ) -> std::result::Result<(), Installed> {
         use std::io::Write;
 
-        // Must stay before the temporary file is created: that order is what
-        // lets `put_next_in_place` take `MANIFEST.next` only when no
-        // `MANIFEST.tmp` is beside it.
-        Self::put_next_in_place(dir).map_err(Installed::No)?;
-        let body = Self::render(next_seq, runs, values);
-
         let tmp = dir.join(MANIFEST_TMP);
         let next = dir.join(MANIFEST_NEXT);
         let final_path = dir.join(MANIFEST);
+        // Both steps must stay before the temporary file is created. The
+        // first is what lets `put_next_in_place` take `MANIFEST.next` only
+        // when no `MANIFEST.tmp` is beside it; the second removes a stale
+        // one before creating or removing `MANIFEST.tmp` could leave it alone.
+        Self::put_next_in_place(dir).map_err(Installed::No)?;
+        remove_stale_next(dir).map_err(Installed::No)?;
+        let body = Self::render(next_seq, runs, values);
+
         let written = (|| {
             let mut file = fs::File::create(&tmp).map_err(|e| Error::io("create manifest", e))?;
+            crate::fault::check("write manifest")?;
             file.write_all(body.as_bytes())
                 .map_err(|e| Error::io("write manifest", e))?;
             file.sync_all()
                 .map_err(|e| Error::io("flush manifest to stable storage", e))?;
             drop(file);
-            match fs::remove_file(&next) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::io("remove an unfinished manifest", e)),
-            }
             crate::fault::check("install manifest")?;
             fs::rename(&tmp, &next).map_err(|e| Error::io("install manifest", e))
         })();
@@ -366,20 +406,24 @@ impl Manifest {
         let Err(err) = renamed else {
             return Ok(());
         };
-        match present(&final_path) {
-            // The old manifest is still in place: the new one is not, and
-            // goes.
-            Ok(true) => {
+        match (present(&final_path), present(&next)) {
+            // Both still there: the rename did not happen, the old manifest
+            // is in place, and the new one goes.
+            (Ok(true), Ok(true)) => {
                 let _ = fs::remove_file(&next);
                 Err(Installed::No(err))
             }
+            // `MANIFEST.next` gone and `MANIFEST` there: the rename took
+            // place and reported an error anyway (a network drive can), so
+            // `MANIFEST` is the new one.
+            (Ok(true), Ok(false)) => Err(Installed::Unsure(err)),
             // No manifest under its name: the new one is the only one. Try
             // the rename once more, and keep it whatever happens.
-            Ok(false) => match rename_over(&next, &final_path) {
+            (Ok(false), _) => match rename_over(&next, &final_path) {
                 Ok(()) => Ok(()),
                 Err(_) => Err(Installed::Unsure(err)),
             },
-            Err(_) => Err(Installed::Unsure(err)),
+            _ => Err(Installed::Unsure(err)),
         }
     }
 

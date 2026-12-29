@@ -51,6 +51,9 @@ opens, and a dropped handle lets go of its directory at once. No format change.
   more; if it fails again the flush or compaction returns the error and keeps
   them, as after a failed directory sync, and the next install or open puts that
   manifest in place.
+- A rename over the manifest that took place but still reported an error (a
+  network drive can) no longer removes the run or value files the new manifest
+  names. Present since 1.0.
 - **A reopen right after a drop could be refused as held** while a child process
   the program had just started still held a copy of the lock file (on Unix, a
   child holds a copy of every open file until it runs its program). 1.4.1 waited

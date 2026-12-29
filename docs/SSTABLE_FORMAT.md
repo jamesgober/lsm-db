@@ -361,21 +361,26 @@ authority on which runs are live and in what order; a run's filename does not by
 itself imply liveness or recency.
 
 The manifest is rewritten on every flush and compaction by writing
-`MANIFEST.tmp`, `fsync`ing it, renaming it to `MANIFEST.next` (removing a
-`MANIFEST.next` beside `MANIFEST` first, so the name is free), and renaming that
+`MANIFEST.tmp`, `fsync`ing it, renaming it to `MANIFEST.next`, and renaming that
 over `MANIFEST`. The rename over `MANIFEST` is the atomic commit point.
 
 Where a rename over a file is two steps (NTFS and FAT remove the old file
 first), a crash between them leaves no `MANIFEST` and the new manifest whole as
 `MANIFEST.next`, which is then the manifest. An open, and every install before
 it creates `MANIFEST.tmp`, first renames a `MANIFEST.next` that has no `MANIFEST`
-and no `MANIFEST.tmp` beside it to `MANIFEST`; a `MANIFEST.next` beside
-`MANIFEST` is from an install that did not finish and is not read. One beside a
-`MANIFEST.tmp` with no `MANIFEST` is stale: an older version, which ignores it,
-wrote a newer manifest through `MANIFEST.tmp` and was cut in its rename. It is
-not read, and the open refuses the store with nothing deleted. (Since 1.16. Before, `MANIFEST.tmp` was renamed straight over
-`MANIFEST`, and that crash left `MANIFEST.tmp` whole and no `MANIFEST`: the store
-was refused until `MANIFEST.tmp` was renamed to `MANIFEST` by hand.)
+and no `MANIFEST.tmp` beside it to `MANIFEST`.
+
+Any other `MANIFEST.next` is stale and is never read. One beside `MANIFEST` is
+from an install that did not finish. One beside a `MANIFEST.tmp` with no
+`MANIFEST` was left by an older version, which ignores it, wrote a newer manifest
+through `MANIFEST.tmp` and was cut in its rename; the open refuses that store
+with nothing deleted. A stale `MANIFEST.next` is removed, and the removal
+synced, before anything that could leave it alone: an install removes it before
+it creates `MANIFEST.tmp`, and a rebuild before it moves `MANIFEST` away.
+
+(Since 1.16. Before, `MANIFEST.tmp` was renamed straight over `MANIFEST`, and
+that crash left `MANIFEST.tmp` whole and no `MANIFEST`: the store was refused
+until `MANIFEST.tmp` was renamed to `MANIFEST` by hand.)
 
 ---
 
