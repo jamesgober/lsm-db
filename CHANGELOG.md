@@ -18,6 +18,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.16.0] - 2026-12-29
+
+A store whose manifest was being replaced during a power cut on Windows now
+opens, and a dropped handle lets go of its directory at once. No format change.
+
+### Fixed
+
+- **A crash while the manifest was replaced could leave a store that refused to
+  open.** On NTFS and FAT a rename over an existing file is two steps: the old
+  file is removed, then the new one renamed. A crash between them at a flush or
+  compaction left no `MANIFEST` and the new manifest whole as `MANIFEST.tmp`.
+  The next open refused the store ("MANIFEST is missing but run files exist");
+  nothing was deleted. A store whose new manifest named no run and no value file
+  was taken for a new one instead, and lost only its next sequence number. The
+  manifest now goes through a free name: written to `MANIFEST.tmp`, flushed,
+  renamed to `MANIFEST.next`, then over `MANIFEST`. An open that finds
+  `MANIFEST.next` and no `MANIFEST` puts it in place, and a directory holding a
+  `MANIFEST.next` is never taken for a new store. Present since 1.0.
+  - **Cost:** one more rename at each flush and compaction commit; nothing per
+    write.
+  - **If it happened:** a store refused that way, with a `MANIFEST.tmp` and no
+    `MANIFEST`, opens once `MANIFEST.tmp` is renamed to `MANIFEST`.
+    `Lsm::rebuild_manifest` also works.
+  - **Going back** to 1.15 or older works. An older version ignores a
+    `MANIFEST.next` left beside `MANIFEST`. If it then writes a manifest and is
+    cut inside its own rename, the newer manifest is in `MANIFEST.tmp`; 1.16
+    does not take a `MANIFEST.next` with a `MANIFEST.tmp` beside it and no
+    `MANIFEST`, and refuses the store as 1.15 would, deleting nothing.
+- A failed rename over the manifest that had already removed the old one no
+  longer removes the run or value files the new manifest names. It is tried once
+  more; if it fails again the flush or compaction returns the error and keeps
+  them, as after a failed directory sync, and the next install or open puts that
+  manifest in place.
+- **A reopen right after a drop could be refused as held** while a child process
+  the program had just started still held a copy of the lock file (on Unix, a
+  child holds a copy of every open file until it runs its program). 1.4.1 waited
+  up to 200 ms for that and then failed. The handle now unlocks the file before
+  closing it, which lets go for every copy at once. Builds with Rust 1.89 or
+  later; older compilers use the fallback lock, which is unchanged.
+
+---
+
 ## [1.15.0] - 2026-12-21
 
 Background compaction can be paced. Additions only: off by default, no format change, and nothing that was there moved.
@@ -821,7 +863,8 @@ Initial scaffold and repository bootstrap. No lsm-db logic yet &mdash; this rele
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.15.0...HEAD
+[Unreleased]: https://github.com/jamesgober/lsm-db/compare/v1.16.0...HEAD
+[1.16.0]: https://github.com/jamesgober/lsm-db/compare/v1.15.0...v1.16.0
 [1.15.0]: https://github.com/jamesgober/lsm-db/compare/v1.14.0...v1.15.0
 [1.14.0]: https://github.com/jamesgober/lsm-db/compare/v1.13.2...v1.14.0
 [1.13.2]: https://github.com/jamesgober/lsm-db/compare/v1.13.1...v1.13.2

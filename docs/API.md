@@ -186,7 +186,10 @@ store's directory with it.
 
 The handle holds the directory (since 1.4): a `LOCK` file in it is locked
 until the handle is dropped or closed, and a second open of the directory, in
-this process or another, fails until then. A directory without a `MANIFEST` is
+this process or another, fails until then. Since 1.16 the handle unlocks the
+file when it is dropped, before closing it, so a child process the program
+started, which holds a copy of every open file until it runs its program,
+does not keep the directory held. A directory without a `MANIFEST` is
 a new store only when it is empty (a `LOCK` file, temporary files, and a
 `wal.log` are allowed); any other content refuses the open, and nothing in the
 directory is changed or removed. A store whose manifest was lost is refused,
